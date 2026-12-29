@@ -411,28 +411,318 @@ index d185fe83..81206373 100644
  #elif defined(PAINTSPLASH_TARGET_MACOS)
  constexpr const char* kTargetTriple = "arm64-apple-macosx" PAINTSPLASH_TARGET_MACOS;
  #else
-diff --git a/runtime/src/vk/vk_draw.cpp b/runtime/src/vk/vk_draw.cpp
-index 49cdfaf3..bcbada7a 100644
+diff --git a/runtime/src/vk/vk_draw.cpp
+index 49cdfaf3..00000000 100644
 --- a/runtime/src/vk/vk_draw.cpp
 +++ b/runtime/src/vk/vk_draw.cpp
-@@ -2408,7 +2408,19 @@ static Pipeline* get_pipeline(const uint32_t* regs, Shader* vs, Shader* ps, Latt
-     if ((!unfinished(vm) && !ensure_module(vm)) || (!unfinished(pm) && !ensure_module(pm))) return nullptr;  // (freed: made again from the disk cache)
+@@ -2408,6 +2408,14 @@ static Pipeline* get_pipeline(const uint32_t* regs, Shader* vs, Shader* ps, Latt
      VkShaderModule gsMod = VK_NULL_HANDLE;
      if (st.topology == 0x11) {
 -        if (!R.features.geometryShader || g_building_ahead) return nullptr;
-+        if (!R.features.geometryShader || g_building_ahead) {
-+            // TODO(ios/moltenvk): Metal has no geometry shaders, so rect
-+            // draws vanish here. Planned fix (ColorThatIOS
-+            // docs/IOS_TARGET.md): vertex-shader quad expansion with a
-+            // pre-generated index pattern (corner from gl_VertexIndex % 4),
-+            // gated on this same feature check so desktop/Android are
-+            // unchanged; CPU expansion is the v1 fallback. Log once so the
-+            // gap is diagnosable instead of silent.
-+            static std::atomic<uint64_t> rect_dropped{0};
-+            if (rect_dropped++ == 0)
-+                LOG("[gfx] rect draw dropped: no geometryShader (MoltenVK/Metal); rect expansion not yet implemented");
-+            return nullptr;
+-        gsMod = rect_gs_module(regs, vs);
+-        if (!gsMod) return nullptr;
++        // Rects (0x11) normally expand in a geometry shader. Without one
++        // (MoltenVK/Metal: geometryShader == false) the pipeline is built
++        // with no GS stage and record_draw expands rects on the CPU
++        // (rect_expand below); building ahead is then fine too. With a
++        // geometry shader, building ahead still cannot make the GS module
++        // (it needs live registers), so those recipes stay skipped.
++        if (R.features.geometryShader) {
++            if (g_building_ahead) return nullptr;
++            gsMod = rect_gs_module(regs, vs);
++            if (!gsMod) return nullptr;
 +        }
-         gsMod = rect_gs_module(regs, vs);
-         if (!gsMod) return nullptr;
      }
+@@ -4304,6 +4312,6 @@ static void make_changed_pipelines() {
+     for (const PipelineRecipe& r : g_pending_pipelines) {
+         const auto vs = g_shaders.find(r.vsKey), ps = g_shaders.find(r.psKey);
+         const auto fs = g_fetch.find(r.fsKey);
+-        if (vs == g_shaders.end() || ps == g_shaders.end() || fs == g_fetch.end() || !fs->second || !vs->second->mod || !ps->second->mod ||
+-            r.st.topology == 0x11)
++        if (vs == g_shaders.end() || ps == g_shaders.end() || fs == g_fetch.end() || !fs->second || !vs->second->mod || !ps->second->mod ||
++            (r.st.topology == 0x11 && R.features.geometryShader))
+             continue;
+@@ -4541,6 +4549,7 @@ static void build_pending_pipelines(int budget, int maxInFlight) {
+         PipelineRecipe& r = g_pending_pipelines[i];
+         auto vi = g_shaders.find(r.vsKey), pi = g_shaders.find(r.psKey);
+         auto fi = g_fetch.find(r.fsKey);
+-        if (vi == g_shaders.end() || pi == g_shaders.end() || fi == g_fetch.end() || !fi->second ||
+-            shader_state(vi->second) == CS_FAILED || shader_state(pi->second) == CS_FAILED || r.st.topology == 0x11) {
++        if (vi == g_shaders.end() || pi == g_shaders.end() || fi == g_fetch.end() || !fi->second ||
++            shader_state(vi->second) == CS_FAILED || shader_state(pi->second) == CS_FAILED ||
++            (r.st.topology == 0x11 && R.features.geometryShader)) {
+             g_pending_pipelines[i] = g_pending_pipelines.back();  // unusable recipe
+@@ -6075,6 +6084,233 @@
+ }
+ 
+ #include "between_draws.inl"
+ 
++// ---------------------------------------------------------------- rect expansion (no geometry shader)
++// GX2 primitive 0x11 (rects): each triple A,B,C holds three corners of a
++// rectangle; the geometry-shader path (rect_gs_module) synthesizes the
++// fourth corner D from the longest clip-space edge and emits a 4-vertex
++// triangle strip. MoltenVK/Metal has no geometry shaders
++// (geometryShader == false), so on such devices record_draw expands rects
++// on the CPU instead: per buffer group a transient vertex buffer with
++// 4 records per rect (A,B,C copied verbatim, D synthesized) plus a
++// transient U32 index buffer (two triangles per rect, following the GS
++// strip order). The pipeline is unchanged (triangle list, no GS stage).
++//
++// Equivalence caveat: the GS extrapolates vertex-shader *outputs*, this
++// extrapolates vertex *inputs*. The two agree only when the vertex shader
++// is affine in the extrapolated attributes (the common case for rect
++// draws: position/uv/color passthrough or linear transforms). Non-affine
++// vertex shaders (e.g. per-vertex lighting, skinning of the synthesized
++// corner) will differ from hardware. Variant selection likewise uses the
++// traced position attribute (object space, quad_corners) rather than
++// clip space, and only for single-rect draws; multi-rect draws and
++// untraceable positions use variant C. Anything this code cannot decode
++// with certainty drops the draw with a one-time log instead of guessing.
++struct RectExpansion {
++    Upload indices;
++    uint32_t rects = 0;
++    Upload vb[16];
++    bool vbOverride[16] = {};
++};
++
++static float rect_half_to_float(uint16_t h) {
++    const int e = (h >> 10) & 31, m = h & 1023;
++    const float v = e == 31 ? (m ? 0.0f : 65504.0f * 2.0f) : std::ldexp((float)(e ? m + 1024 : m), (e ? e : 1) - 25);
++    return h & 0x8000 ? -v : v;
++}
++static uint16_t rect_float_to_half(float f) {
++    uint32_t x;
++    memcpy(&x, &f, 4);
++    uint32_t sign = (x >> 16) & 0x8000;
++    int32_t e = (int32_t)((x >> 23) & 0xFF) - 127 + 15;
++    uint32_t m = x & 0x7FFFFF;
++    if (e <= 0) {
++        if (e < -10) return (uint16_t)sign;
++        m = (m | 0x800000) >> (1 - e);
++        return (uint16_t)(sign | ((m + 0x1000) >> 13));
++    }
++    if (e >= 31) return (uint16_t)(sign | 0x7C00);
++    uint32_t h = sign | ((uint32_t)e << 10) | (m >> 13);
++    if (m & 0x1000) h++;
++    return (uint16_t)h;
++}
++
++// Attribute layouts this expansion can extrapolate, by Latte E_HWFMT value
++// (see vertex_format_raw in vk_formats.cpp): kind 0 = float32 components,
++// 1 = float16 components, 2 = 8-bit components extrapolated in the integer
++// domain and clamped (exact for unsigned/normalized data; signed-normalized
++// extremes are approximated). Everything else (16/32-bit integer, packed
++// 10_10_10_2 / 2_10_10_10, 4_4) returns false: the draw is dropped.
++static bool rect_attr_layout(uint32_t hw, uint32_t& comps, int& kind) {
++    switch (hw) {
++    case 0x0E: comps = 1; kind = 0; return true;  // 32_FLOAT
++    case 0x1E: comps = 2; kind = 0; return true;  // 32_32_FLOAT
++    case 0x30: comps = 3; kind = 0; return true;  // 32_32_32_FLOAT
++    case 0x23: comps = 4; kind = 0; return true;  // 32_32_32_32_FLOAT
++    case 0x06: comps = 1; kind = 1; return true;  // 16_FLOAT
++    case 0x10: comps = 2; kind = 1; return true;  // 16_16_FLOAT
++    case 0x2E: comps = 3; kind = 1; return true;  // 16_16_16_FLOAT
++    case 0x20: comps = 4; kind = 1; return true;  // 16_16_16_16_FLOAT
++    case 0x01: comps = 1; kind = 2; return true;  // 8
++    case 0x07: comps = 2; kind = 2; return true;  // 8_8
++    case 0x2C: comps = 3; kind = 2; return true;  // 8_8_8
++    case 0x1A: comps = 4; kind = 2; return true;  // 8_8_8_8
++    default: return false;
++    }
++}
++
++static bool rect_expand(const uint32_t* regs, Shader* vs, LatteFetchShader* fs, uint32_t count, uint32_t indexType,
++                        uint32_t indexAddr, uint32_t baseVertex, RectExpansion& out) {
++    auto drop = [](const char* why) {
++        static std::atomic<uint64_t> dropped{0};
++        if (dropped++ < 8) LOG("[gfx] rect draw dropped (CPU expansion): %s", why);
++        return false;
++    };
++    // Stream-out would write the synthesized vertices to guest memory with
++    // hardware ordering/counts this expansion cannot reproduce.
++    if (regs[REGADDR::VGT_STRMOUT_EN] & 1) return drop("stream-out enabled");
++    const uint32_t rects = count / 3;  // trailing vertices (e.g. a 4th fullscreen corner) are not a rect
++    if (!rects) return drop("count < 3");
++    if (rects > (1u << 18)) return drop("too many rects");
++    // Variant by longest edge, mirroring rect_gs_module: A if d01 longest,
++    // B if d02 longest, else C. quad_corners only traces the first triple,
++    // so multi-rect draws keep the default variant C.
++    int variant = 2;
++    if (rects == 1) {
++        float c[4][4] = {};
++        if (quad_corners(regs, vs, fs, indexType, indexAddr, baseVertex, 3, c)) {
++            auto dist = [&](int i, int j) {
++                const float dx = c[i][0] - c[j][0], dy = c[i][1] - c[j][1];
++                return dx * dx + dy * dy;
++            };
++            const float d01 = dist(0, 1), d02 = dist(0, 2), d12 = dist(1, 2);
++            if (d01 > d02 && d01 > d12) variant = 0;
++            else if (d02 > d01 && d02 > d12) variant = 1;
++        }
++    }
++    {
++        static std::atomic<uint64_t> paths[3] = {};
++        if (paths[variant]++ == 0)
++            LOG("[gfx] rect CPU expansion active (variant %c, %u rects)", 'A' + variant, rects);
++    }
++    // D = coeff[0]*A + coeff[1]*B + coeff[2]*C, per variant (rect_gs_module
++    // gen4thVertexA/B/C); seq is its emitted strip order.
++    static const float coeff[3][3] = {{1, 1, -1}, {1, -1, 1}, {-1, 1, 1}};
++    static const uint32_t seq[3][4] = {{2, 1, 0, 3}, {1, 2, 0, 3}, {0, 1, 2, 3}};
++    std::vector<uint32_t> ids(3 * (size_t)rects);
++    for (uint32_t i = 0; i < 3 * rects; i++) {
++        const uint64_t id = (uint64_t)guest_index(indexType, indexAddr, i) + baseVertex;
++        if (id > 0x7FFFFFFFull) return drop("vertex id out of range");
++        ids[i] = (uint32_t)id;
++    }
++    struct AttrPlan { uint32_t offset, comps; int kind; };
++    struct GroupPlan {
++        uint32_t slot = 0, addr = 0, size = 0, stride = 0;
++        bool expand = false;
++        std::vector<AttrPlan> attrs;
++    };
++    std::vector<GroupPlan> plans;
++    for (auto& g : fs->bufferGroups) {
++        if (g.wide) return drop("wide buffer group");
++        GroupPlan plan;
++        plan.slot = (uint32_t)g.attributeBufferIndex;
++        plan.addr = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + g.attributeBufferIndex * 7];
++        plan.size = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + g.attributeBufferIndex * 7 + 1] + 1;
++        plan.stride = (regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + g.attributeBufferIndex * 7 + 2] >> 11) & 0xFFFF;
++        bool any = false, instanced = false, vertexData = false;
++        for (sint32 j = 0; j < g.attribCount; j++) {
++            auto& a = g.attrib[j];
++            if ((sint32)a.semanticId < 0) continue;
++            const sint32 loc = vs->dec->resourceMapping.attributeMapping[a.semanticId];
++            if (loc < 0) continue;
++            if (vertex_format((uint32_t)a.format) == VK_FORMAT_UNDEFINED) continue;
++            any = true;
++            if (a.fetchType == LatteConst::VertexFetchType2::INSTANCE_DATA) instanced = true;
++            else vertexData = true;
++            if (a.words) return drop("attribute with words");
++            uint32_t comps;
++            int kind;
++            if (!rect_attr_layout((uint32_t)a.format, comps, kind)) return drop("unsupported attribute format");
++            const uint32_t compBytes = kind == 0 ? 4 : kind == 1 ? 2 : 1;
++            if ((uint64_t)(uint32_t)a.offset + comps * compBytes > plan.stride && plan.stride)
++                return drop("attribute past stride");
++            // Guest float32 data is big-endian and byte-swapped in the
++            // shader; only the swap mode quad_corners proves is handled.
++            if (kind == 0 && a.endianSwap != LatteConst::VertexFetchEndianMode::SWAP_U32)
++                return drop("float attribute without SWAP_U32");
++            plan.attrs.push_back({(uint32_t)a.offset, comps, kind});
++        }
++        if (!any) continue;  // not bound by the pipeline; record_draw binds it as before
++        if (instanced && plan.stride) {
++            if (vertexData) return drop("mixed instanced/vertex group");
++            plans.push_back(std::move(plan));  // instanced group: original buffer, unchanged
++            continue;
++        }
++        if (!plan.stride) return drop("zero stride");
++        if (plan.slot >= 16) return drop("buffer slot out of range");
++        if (!plan.addr || plan.addr + (uint64_t)plan.size > 0x100000000ull) return drop("vertex buffer out of range");
++        for (uint32_t id : ids)
++            if ((uint64_t)id * plan.stride + plan.stride > plan.size) return drop("vertex id past buffer size");
++        plan.expand = true;
++        plans.push_back(std::move(plan));
++    }
++    out.indices = upload_alloc(24ull * rects, 4);
++    if (!out.indices.ptr) return drop("index upload failed");
++    uint32_t* indexData = (uint32_t*)out.indices.ptr;
++    for (uint32_t r = 0; r < rects; r++) {
++        const uint32_t s0 = seq[variant][0] + 4 * r, s1 = seq[variant][1] + 4 * r;
++        const uint32_t s2 = seq[variant][2] + 4 * r, s3 = seq[variant][3] + 4 * r;
++        indexData[6 * r + 0] = s0; indexData[6 * r + 1] = s1; indexData[6 * r + 2] = s2;
++        indexData[6 * r + 3] = s2; indexData[6 * r + 4] = s1; indexData[6 * r + 5] = s3;
++    }
++    for (auto& plan : plans) {
++        if (!plan.expand) continue;
++        Upload u = upload_alloc(4ull * rects * plan.stride, 16);
++        if (!u.ptr) return drop("vertex upload failed");
++        const uint8_t* guest = mem::ptr(plan.addr);
++        for (uint32_t r = 0; r < rects; r++) {
++            const uint8_t* src[3];
++            uint8_t* dst[4];
++            for (int k = 0; k < 3; k++) {
++                src[k] = guest + (size_t)ids[3 * r + k] * plan.stride;
++                dst[k] = u.ptr + ((size_t)4 * r + k) * plan.stride;
++                memcpy(dst[k], src[k], plan.stride);
++            }
++            dst[3] = u.ptr + ((size_t)4 * r + 3) * plan.stride;
++            memcpy(dst[3], src[0], plan.stride);  // D starts as a copy of A; consumed attributes are extrapolated below
++            for (auto& at : plan.attrs) {
++                for (uint32_t c = 0; c < at.comps; c++) {
++                    if (at.kind == 0) {
++                        float v[3];
++                        for (int k = 0; k < 3; k++)
++                            v[k] = bitsf_(ld32(plan.addr + ids[3 * r + k] * plan.stride + at.offset + c * 4));
++                        const float d = coeff[variant][0] * v[0] + coeff[variant][1] * v[1] + coeff[variant][2] * v[2];
++                        uint32_t bits;
++                        memcpy(&bits, &d, 4);
++                        bits = __builtin_bswap32(bits);
++                        memcpy(dst[3] + at.offset + c * 4, &bits, 4);
++                    } else if (at.kind == 1) {
++                        float v[3];
++                        for (int k = 0; k < 3; k++)
++                            v[k] = rect_half_to_float(ld16(plan.addr + ids[3 * r + k] * plan.stride + at.offset + c * 2));
++                        const float d = coeff[variant][0] * v[0] + coeff[variant][1] * v[1] + coeff[variant][2] * v[2];
++                        uint16_t half = __builtin_bswap16(rect_float_to_half(d));
++                        memcpy(dst[3] + at.offset + c * 2, &half, 2);
++                    } else {
++                        int v[3];
++                        for (int k = 0; k < 3; k++) v[k] = src[k][at.offset + c];
++                        const int d = (int)(coeff[variant][0] * v[0] + coeff[variant][1] * v[1] + coeff[variant][2] * v[2]);
++                        dst[3][at.offset + c] = (uint8_t)std::clamp(d, 0, 255);
++                    }
++                }
++            }
++        }
++        out.vb[plan.slot] = u;
++        out.vbOverride[plan.slot] = true;
++    }
++    out.rects = rects;
++    return true;
++}
++
+ // Records a draw whose state is resolved (Prepared): dynamic state, vertex buffers, descriptors and
+ // the draw itself, inside the current render pass.
+@@ -6154,6 +6390,12 @@ static void record_draw(const uint32_t* regs, const Prepared& P, uint32_t prim,
+     g_ds.valid = true;  // all dynamic state above is now set in this pass
+ 
++    // Rects without a geometry shader (MoltenVK/Metal) expand on the CPU;
++    // a draw rect_expand cannot decode safely is dropped (logged there).
++    const bool expandRect = prim == 0x11 && !R.features.geometryShader;
++    RectExpansion rectExp;
++    if (expandRect && !rect_expand(regs, vs, fs, count, indexType, indexAddr, baseVertex, rectExp)) return;
++
+     // vertex buffers
+     for (auto& g : fs->bufferGroups) {
+         uint32_t addr = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + g.attributeBufferIndex * 7];
+         uint32_t size = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + g.attributeBufferIndex * 7 + 1] + 1;
+@@ -6160,7 +6402,9 @@
+         uint32_t addr = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + g.attributeBufferIndex * 7];
+         uint32_t size = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + g.attributeBufferIndex * 7 + 1] + 1;
+-        if (!addr || addr + (uint64_t)size > 0x100000000ull) continue;
+-        Upload u = g.wide ? wide_vertex_buffer(*g.wide, addr, size, vs->spareBones) : vertex_buffer(addr, size);
+-        VkDeviceSize off = u.offset;
+-        uint32_t slot = (uint32_t)g.attributeBufferIndex;
++        uint32_t slot = (uint32_t)g.attributeBufferIndex;
++        Upload u;
++        if (slot < 16 && rectExp.vbOverride[slot]) u = rectExp.vb[slot];  // CPU-expanded rect vertices
++        else if (!addr || addr + (uint64_t)size > 0x100000000ull) continue;
++        else u = g.wide ? wide_vertex_buffer(*g.wide, addr, size, vs->spareBones) : vertex_buffer(addr, size);
++        VkDeviceSize off = u.offset;
+         if (slot < 16 && g_ds.vb[slot] == u.buf && g_ds.vbOffset[slot] == off) continue;
+@@ -6188,4 +6432,11 @@
+     occlusion_draw(targetScale * targetScaleY);
+-    if (!indices.n) {
++    if (expandRect) {
++        if (g_ds.ib != rectExp.indices.buf || g_ds.ibType != VK_INDEX_TYPE_UINT32) {
++            vkCmdBindIndexBuffer(cmd, rectExp.indices.buf, 0, VK_INDEX_TYPE_UINT32);
++            g_ds.ib = rectExp.indices.buf;
++            g_ds.ibType = VK_INDEX_TYPE_UINT32;
++        }
++        vkCmdDrawIndexed(cmd, 6 * rectExp.rects, instances, (uint32_t)(rectExp.indices.offset / 4), 0, 0);
++    } else if (!indices.n) {
+         vkCmdDraw(cmd, count, instances, baseVertex, 0);
+     } else {
