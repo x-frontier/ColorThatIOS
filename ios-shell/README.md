@@ -41,3 +41,9 @@ code recompiled on the builder's Mac from their own dump (see
 Authored without a Mac: CI typechecks these sources against the iOS 17
 SDK (`.github/workflows/ios-shell-check.yml`), but nothing has run on a
 device yet.
+
+CI note (2026-12-29): shell check and toolchain check pass on GitHub
+macOS runners. The first shell-IPA and upstream macOS runs were cancelled
+before starting because no hosted macOS arm64 runner was acquired
+(capacity), not because of a code failure; pushing this note retriggers
+the shell IPA workflow.
