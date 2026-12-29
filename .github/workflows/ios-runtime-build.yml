@@ -1,0 +1,66 @@
+name: iOS runtime build (Paint Splash patches)
+
+# Phase 2/3: check out upstream Paint Splash at the pinned commit, apply
+# patches/paintsplash/*.patch, and compile-check the static iOS runtime
+# library (PAINTSPLASH_IOS) for arm64-apple-ios on a macOS runner.
+# NO game code, no dump, no generated code, no IPA — source only.
+
+on:
+  push:
+    paths:
+      - "patches/paintsplash/**"
+      - "cmake/ios.toolchain.cmake"
+      - ".github/workflows/ios-runtime-build.yml"
+  workflow_dispatch:
+
+env:
+  UPSTREAM_REPO: SomeComputerGuy/paintsplash
+  UPSTREAM_COMMIT: 34b382eccb42755fbb7ba4f18edaa18c7f03ecf0
+
+jobs:
+  build-ios-runtime:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out ColorThatIOS (patches + toolchain)
+        uses: actions/checkout@v4
+
+      - name: Check out upstream Paint Splash (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_COMMIT }}
+          path: upstream
+
+      - name: Apply iOS patches
+        run: |
+          cd upstream
+          for p in "$GITHUB_WORKSPACE"/patches/paintsplash/*.patch; do
+            echo "Applying $p"
+            git apply --check "$p"
+            git apply "$p"
+          done
+          git status --short
+
+      - name: Install build tools (ninja, glslc via shaderc)
+        run: |
+          brew install ninja shaderc
+          glslc --version
+          xcodebuild -version
+
+      - name: Configure iOS runtime target
+        run: |
+          cmake -S upstream -B build/ios -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/ios.toolchain.cmake" \
+            -DPAINTSPLASH_IOS=ON
+
+      - name: Build static runtime library (compile-check)
+        run: cmake --build build/ios --target paintsplash_runtime -j 3
+
+      - name: Verify arm64 iOS archive
+        run: |
+          LIB="$(find build/ios -name 'libpaintsplash_runtime.a' | head -1)"
+          echo "Built: $LIB"
+          xcrun lipo -info "$LIB"
+          xcrun lipo -info "$LIB" | grep -q arm64
