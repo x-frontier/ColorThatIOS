@@ -29,7 +29,16 @@ private final class ExtractProgressBox {
     init(_ handler: @escaping (Double) -> Void) { self.handler = handler }
 }
 
-final class RuntimeBridge {
+/// Threading: the bridge is called from the main actor (lifecycle,
+/// input, surface) and from a detached task (blocking .wua extraction);
+/// C callbacks arrive on runtime threads and hop to the main queue
+/// before touching handlers. Handler vars are set once by GameSession
+/// before start() and only read on the main queue afterwards;
+/// callbacksStorage is written in start() before the runtime thread
+/// exists. That contract is why @unchecked Sendable is sound here —
+/// raw swiftc typechecks in Swift 6 language mode, where a static
+/// singleton of a non-Sendable class is an error.
+final class RuntimeBridge: @unchecked Sendable {
     static let shared = RuntimeBridge()
 
     // MARK: - C types (mirror ios_bridge.h exactly)

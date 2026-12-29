@@ -214,13 +214,22 @@ final class GameSession: ObservableObject {
         }
         try? ContainerLayout.ensureDirectories()
         state = .extracting(progress: 0)
+        // Progress crosses from the detached extraction task to the main
+        // actor through an AsyncStream: a @Sendable closure capturing
+        // this @MainActor session is a Swift 6 language-mode error.
+        let (progressStream, progressContinuation) =
+            AsyncStream<Double>.makeStream()
         Task {
-            let error = await Self.extractStagedWua { [weak self] fraction in
-                Task { @MainActor in
-                    guard let self, case .extracting = self.state else { return }
-                    self.state = .extracting(progress: fraction)
-                }
+            for await fraction in progressStream {
+                guard case .extracting = state else { break }
+                state = .extracting(progress: fraction)
             }
+        }
+        Task {
+            let error = await Self.extractStagedWua { fraction in
+                progressContinuation.yield(fraction)
+            }
+            progressContinuation.finish()
             if let error {
                 state = .failed(message: error)
             } else if ContainerLayout.hasExtractedGame {
