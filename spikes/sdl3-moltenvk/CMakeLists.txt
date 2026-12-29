@@ -45,11 +45,27 @@ FetchContent_Declare(volk
 
 FetchContent_MakeAvailable(SDL3 moltenvk vulkan_headers volk)
 
-set(MOLTENVK_IOS_LIB
-  ${moltenvk_SOURCE_DIR}/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a)
-if(NOT EXISTS ${MOLTENVK_IOS_LIB})
-  message(FATAL_ERROR "MoltenVK iOS static slice not found: ${MOLTENVK_IOS_LIB}")
+# FetchContent strips a single top-level archive dir, so the slice may sit
+# at MoltenVK/static/... or MoltenVK/MoltenVK/static/... under SOURCE_DIR
+# depending on tarball layout; resolve robustly instead of hard-coding.
+# (Same fix as patches/paintsplash 0001 in cmake/ios.cmake, 047d27f.)
+file(GLOB_RECURSE MOLTENVK_CANDIDATES
+  "${moltenvk_SOURCE_DIR}/*/MoltenVK.xcframework/ios-arm64/libMoltenVK.a")
+list(APPEND MOLTENVK_CANDIDATES
+  "${moltenvk_SOURCE_DIR}/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
+  "${moltenvk_SOURCE_DIR}/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a")
+set(MOLTENVK_IOS_LIB "")
+foreach(cand IN LISTS MOLTENVK_CANDIDATES)
+  if(EXISTS "${cand}")
+    set(MOLTENVK_IOS_LIB "${cand}")
+    break()
+  endif()
+endforeach()
+if(NOT MOLTENVK_IOS_LIB)
+  file(GLOB_RECURSE _mvk_all "${moltenvk_SOURCE_DIR}/libMoltenVK.a" "${moltenvk_SOURCE_DIR}/*/libMoltenVK.a")
+  message(FATAL_ERROR "MoltenVK iOS static slice not found under ${moltenvk_SOURCE_DIR}; libMoltenVK.a files present: ${_mvk_all}")
 endif()
+message(STATUS "MoltenVK iOS static slice: ${MOLTENVK_IOS_LIB}")
 
 add_executable(sdl3_moltenvk_spike main.cpp ${volk_SOURCE_DIR}/volk.c)
 target_include_directories(sdl3_moltenvk_spike PRIVATE
