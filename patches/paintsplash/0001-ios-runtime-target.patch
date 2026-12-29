@@ -1,0 +1,234 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6ce0ca41..b9f3be63 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ cmake_minimum_required(VERSION 3.20)
+ option(PAINTSPLASH_DESKTOP "Linux and macOS: the program (else only the tool recomp_llvm)" OFF)
++option(PAINTSPLASH_IOS "iOS: static runtime library for arm64-apple-ios (no LLVM/JIT/updater/FFmpeg; game objects precompiled on the build Mac)" OFF)
+ if(PAINTSPLASH_DESKTOP AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+   set(CMAKE_OSX_DEPLOYMENT_TARGET 13.3 CACHE STRING "oldest macOS")
+ endif()
+@@ -171,6 +172,9 @@ if(ANDROID)
+ 
+   include(cmake/licenses.cmake)
+ 
++elseif(PAINTSPLASH_IOS)
++  include(cmake/ios.cmake NO_POLICY_SCOPE)
++
+ elseif(WIN32 OR (PAINTSPLASH_DESKTOP AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")))
+   include(cmake/desktop.cmake NO_POLICY_SCOPE)
+ 
+@@ -199,8 +203,11 @@ paintsplash_release_cs_eur_end:
+   target_link_libraries(recomp_llvm PRIVATE ${PAINTSPLASH_LLVM_LIBS} ZLIB::ZLIB)
+ 
+ else()
+-  message(FATAL_ERROR "supported targets: Android, Linux, macOS and Windows (Vulkan); see README.md")
++  message(FATAL_ERROR "supported targets: Android, Linux, macOS, Windows and iOS (PAINTSPLASH_IOS, Vulkan); see README.md")
+ endif()
+ if(TARGET paintsplash)
+   target_link_libraries(paintsplash PRIVATE zstd_dec lzma920_dec)
+ endif()
++if(TARGET paintsplash_runtime)
++  target_link_libraries(paintsplash_runtime PUBLIC zstd_dec lzma920_dec)
++endif()
+diff --git a/cmake/ios.cmake b/cmake/ios.cmake
+new file mode 100644
+index 00000000..89ba69ef
+--- /dev/null
++++ b/cmake/ios.cmake
+@@ -0,0 +1,95 @@
++# iOS target (PAINTSPLASH_IOS=ON): static runtime library for
++# arm64-apple-ios, linked into the app shell at the finale together with
++# game objects precompiled on a Mac the builder controls.
++# Modelled on cmake/desktop.cmake + the Android library shape, minus:
++#   - embedded LLVM / device recompilation (cmake/device_recomp.cmake):
++#     iOS W^X forbids JITLink; the app contains no code generation.
++#   - self-updater (runtime/src/desktop/updater.cpp et al.): updates mean
++#     rebuilding/re-signing; nothing downloads code at runtime.
++#   - FFmpeg (cmake/ffmpeg.cmake): movies go through VideoToolbox
++#     (runtime/src/ios/movie_videotoolbox.cpp, currently a stub).
++#   - desktop main/menu UI: the SwiftUI shell owns lifecycle; SDL3 runs
++#     window/input/audio. Entry-point wiring is Phase 3 work.
++# Compile-check only in CI: a static library, no game code, no IPA.
++# Design targets: iPhone 13 (4 GB RAM), native 30 fps, <=720p render
++# scale, no frame interpolation (see ColorThatIOS docs/IOS_TARGET.md).
++
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
++  message(FATAL_ERROR "PAINTSPLASH_IOS needs the iOS toolchain file (CMAKE_SYSTEM_NAME=iOS)")
++endif()
++if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
++  message(FATAL_ERROR "clang 17 or newer is needed (preserve_most returns)")
++endif()
++
++include(cmake/vulkan_parts.cmake NO_POLICY_SCOPE)
++FetchContent_Declare(vulkan_headers URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz
++                     URL_HASH SHA256=e5c30210ffe513138552c12f5e3cc98224c9982df6ed93a4b7c76e7a8524ac1e SOURCE_SUBDIR none)
++FetchContent_MakeAvailable(glslang vma volk vulkan_headers)
++
++# SDL3 3.4.22 static, same pin as desktop
++set(SDL_STATIC ON CACHE BOOL "" FORCE)
++set(SDL_SHARED OFF CACHE BOOL "" FORCE)
++foreach(o SDL_TEST_LIBRARY SDL_TESTS SDL_EXAMPLES SDL_INSTALL SDL_CAMERA)
++  set(${o} OFF CACHE BOOL "" FORCE)
++endforeach()
++FetchContent_Declare(SDL3 URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz
++                     URL_HASH SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427)
++FetchContent_MakeAvailable(SDL3)
++
++# MoltenVK 1.4.2 iOS tarball, static ios-arm64 slice (no dylib signing)
++FetchContent_Declare(moltenvk URL https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar
++                     URL_HASH SHA256=b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1 SOURCE_SUBDIR none)
++FetchContent_MakeAvailable(moltenvk)
++set(MOLTENVK_IOS_LIB ${moltenvk_SOURCE_DIR}/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a)
++if(NOT EXISTS ${MOLTENVK_IOS_LIB})
++  message(FATAL_ERROR "MoltenVK iOS static slice not found: ${MOLTENVK_IOS_LIB}")
++endif()
++
++find_package(ZLIB REQUIRED)
++include(cmake/archives.cmake NO_POLICY_SCOPE)
++target_link_libraries(cemu_latte PUBLIC ZLIB::ZLIB)
++find_program(GLSLC glslc REQUIRED NO_CMAKE_FIND_ROOT_PATH)
++set(PAGE_SHADERS page.vert page.frag)
++include(cmake/own_shaders.cmake)
++
++file(GLOB VK_SOURCES CONFIGURE_DEPENDS runtime/src/vk/*.cpp)
++list(FILTER VK_SOURCES EXCLUDE REGEX "/vk_vsync\\.cpp$")
++# Shared non-desktop helpers the desktop build also reuses (game check /
++# archive / unpack), excluding JNI and updater pieces.
++set(IOS_SOURCES
++  runtime/src/android/game_check.cpp
++  runtime/src/android/game_archive.cpp
++  runtime/src/android/unpack.cpp
++  runtime/src/ios/movie_videotoolbox.cpp
++  runtime/src/ios/static_recomp_table.cpp)
++set_source_files_properties(${GX2_SOURCES} ${VK_SOURCES} ${IOS_SOURCES}
++  PROPERTIES COMPILE_OPTIONS "-include;${CEMU_DIR}/cemu_shim.h")
++
++add_library(paintsplash_runtime STATIC ${RUNTIME_SOURCES}
++  runtime/src/audio_out_sdl.cpp runtime/src/audio_queue.cpp
++  ${GX2_SOURCES} ${VK_SOURCES} ${IOS_SOURCES}
++  ${volk_SOURCE_DIR}/volk.c ${SPV_INCS}
++  runtime/src/recomp/program.cpp runtime/src/recomp/decode.cpp)
++add_dependencies(paintsplash_runtime paintsplash_build_info)
++target_include_directories(paintsplash_runtime PRIVATE runtime/include runtime/src runtime/src/gx2
++  ${vma_SOURCE_DIR}/include ${glslang_SOURCE_DIR} ${volk_SOURCE_DIR}
++  ${vulkan_headers_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/shaders)
++target_include_directories(paintsplash_runtime PRIVATE ${libarchive_SOURCE_DIR}/libarchive)
++target_compile_definitions(paintsplash_runtime PRIVATE
++  VK_NO_PROTOTYPES VK_USE_PLATFORM_METAL_EXT
++  VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1
++  VMA_VULKAN_VERSION=1001000
++  PAINTSPLASH_TARGET_IOS="${CMAKE_OSX_DEPLOYMENT_TARGET}"
++  PAINTSPLASH_NO_UPDATER=1 PAINTSPLASH_NO_FFMPEG=1)
++target_compile_options(paintsplash_runtime PRIVATE -Wall -Wno-unused-function
++  -Wno-unused-variable -Wno-unused-private-field -Wno-nullability-completeness
++  -Wno-mismatched-tags -ffp-contract=off)
++target_link_libraries(paintsplash_runtime PUBLIC
++  cemu_latte glslang glslang-default-resource-limits SPIRV SDL3::SDL3
++  archive_static ZLIB::ZLIB ${MOLTENVK_IOS_LIB}
++  "-framework Metal" "-framework Foundation" "-framework QuartzCore"
++  "-framework CoreGraphics" "-framework IOSurface" "-framework UIKit"
++  "-framework VideoToolbox" "-framework CoreMedia" "-framework AVFoundation")
++# NOTE: no device_recomp.cmake, no ffmpeg.cmake, no updater target.
++# The finale link adds the precompiled game objects; their registration
++# unit fills g_recomp_funcs/g_recomp_imports (static_recomp_table.cpp).
+diff --git a/runtime/src/ios/movie_videotoolbox.cpp b/runtime/src/ios/movie_videotoolbox.cpp
+new file mode 100644
+index 00000000..82c10b14
+--- /dev/null
++++ b/runtime/src/ios/movie_videotoolbox.cpp
+@@ -0,0 +1,20 @@
++// iOS movie decoding: VideoToolbox instead of FFmpeg (decision stub).
++//
++// Desktop uses FFmpeg 9.1 shared libs (LGPL) via
++// runtime/src/desktop/movie_decoder.cpp. On iOS v1 we avoid cross-building
++// FFmpeg: Color Splash movies are H.264-class, and VideoToolbox
++// (VTDecompressionSession) + AVFoundation cover H.264/AAC with zero bundle
++// cost. Exact container/codec details are unverified until a dump is
++// inspected on the finale Mac; if VideoToolbox cannot handle a stream,
++// fall back to a minimal static FFmpeg (h264/aac only) and record the
++// LGPL source offer in NOTICE.
++//
++// This stub satisfies the MovieDecoder seam so the iOS runtime library
++// links; open() returns nullptr (no movie) until the real
++// VTDecompressionSession implementation lands in Phase 3. Boot-to-title
++// must not depend on movies playing.
++#include "../hle/movie_decoder.h"
++
++std::unique_ptr<MovieDecoder> MovieDecoder::open(const std::vector<uint8_t>&) {
++    return nullptr;  // TODO(ios): VTDecompressionSession H.264 decoder
++}
+diff --git a/runtime/src/ios/static_recomp_table.cpp b/runtime/src/ios/static_recomp_table.cpp
+new file mode 100644
+index 00000000..3049ea25
+--- /dev/null
++++ b/runtime/src/ios/static_recomp_table.cpp
+@@ -0,0 +1,29 @@
++// iOS static recompilation table seam (Phase 2/3 groundwork).
++//
++// On desktop/Android, runtime/src/recomp/loader.cpp JITLinks objects
++// recompiled on the device and fills g_recomp_funcs / g_recomp_imports
++// (runtime/include/recomp_table.h). iOS forbids that (W^X), so the finale
++// build instead:
++//   1. runs the recomp_llvm host tool on a Mac the builder controls,
++//      emitting arm64-apple-ios Mach-O objects from their own dump;
++//   2. statically links those objects into the app;
++//   3. links a generated registration unit that defines the table symbols
++//      below from the linked game functions.
++//
++// Until that generated unit exists, these weak definitions keep the
++// runtime library linkable in CI with NO game code: empty tables, entry
++// point 0. The finale's strong definitions replace them at link time.
++// Nothing here may ever be populated from a downloaded copy: the only
++// supported input is the builder's own legally dumped EUR v0 / USA v16 /
++// JP v16 release, hash-verified before recompilation.
++#include "recomp_table.h"
++
++extern "C" {
++
++__attribute__((weak)) const RecompEntry* g_recomp_funcs = nullptr;
++__attribute__((weak)) unsigned g_recomp_func_count = 0;
++__attribute__((weak)) const RecompImport* g_recomp_imports = nullptr;
++__attribute__((weak)) unsigned g_recomp_import_count = 0;
++__attribute__((weak)) uint32_t g_recomp_entry_point = 0;
++
++}  // extern "C"
+diff --git a/runtime/src/recomp/target.h b/runtime/src/recomp/target.h
+index d185fe83..81206373 100644
+--- a/runtime/src/recomp/target.h
++++ b/runtime/src/recomp/target.h
+@@ -19,6 +19,8 @@ static inline void init_asm_printer() { LLVMInitializeX86AsmPrinter(); }
+ #else
+ #ifdef _WIN32
+ constexpr const char* kTargetTriple = "aarch64-w64-windows-gnu";
++#elif defined(PAINTSPLASH_TARGET_IOS)
++constexpr const char* kTargetTriple = "arm64-apple-ios" PAINTSPLASH_TARGET_IOS;
+ #elif defined(PAINTSPLASH_TARGET_MACOS)
+ constexpr const char* kTargetTriple = "arm64-apple-macosx" PAINTSPLASH_TARGET_MACOS;
+ #else
+diff --git a/runtime/src/vk/vk_draw.cpp b/runtime/src/vk/vk_draw.cpp
+index 49cdfaf3..bcbada7a 100644
+--- a/runtime/src/vk/vk_draw.cpp
++++ b/runtime/src/vk/vk_draw.cpp
+@@ -2408,7 +2408,19 @@ static Pipeline* get_pipeline(const uint32_t* regs, Shader* vs, Shader* ps, Latt
+     if ((!unfinished(vm) && !ensure_module(vm)) || (!unfinished(pm) && !ensure_module(pm))) return nullptr;  // (freed: made again from the disk cache)
+     VkShaderModule gsMod = VK_NULL_HANDLE;
+     if (st.topology == 0x11) {
+-        if (!R.features.geometryShader || g_building_ahead) return nullptr;
++        if (!R.features.geometryShader || g_building_ahead) {
++            // TODO(ios/moltenvk): Metal has no geometry shaders, so rect
++            // draws vanish here. Planned fix (ColorThatIOS
++            // docs/IOS_TARGET.md): vertex-shader quad expansion with a
++            // pre-generated index pattern (corner from gl_VertexIndex % 4),
++            // gated on this same feature check so desktop/Android are
++            // unchanged; CPU expansion is the v1 fallback. Log once so the
++            // gap is diagnosable instead of silent.
++            static std::atomic<uint64_t> rect_dropped{0};
++            if (rect_dropped++ == 0)
++                LOG("[gfx] rect draw dropped: no geometryShader (MoltenVK/Metal); rect expansion not yet implemented");
++            return nullptr;
++        }
+         gsMod = rect_gs_module(regs, vs);
+         if (!gsMod) return nullptr;
+     }
