@@ -2,19 +2,24 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 6ce0ca41..b9f3be63 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,8 @@
  cmake_minimum_required(VERSION 3.20)
  option(PAINTSPLASH_DESKTOP "Linux and macOS: the program (else only the tool recomp_llvm)" OFF)
 +option(PAINTSPLASH_IOS "iOS: static runtime library for arm64-apple-ios (no LLVM/JIT/updater/FFmpeg; game objects precompiled on the build Mac)" OFF)
++option(PAINTSPLASH_WUA_EXTRACT "host tool wua_extract: extract builder's own .wua locally (no LLVM)" OFF)
++option(PAINTSPLASH_RECOMP_TOOL "host tool recomp_llvm incl. Windows build (finale; no game code in CI)" OFF)
  if(PAINTSPLASH_DESKTOP AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
    set(CMAKE_OSX_DEPLOYMENT_TARGET 13.3 CACHE STRING "oldest macOS")
  endif()
-@@ -171,6 +172,9 @@ if(ANDROID)
+@@ -171,6 +172,12 @@ if(ANDROID)
  
    include(cmake/licenses.cmake)
  
 +elseif(PAINTSPLASH_IOS)
 +  include(cmake/ios.cmake NO_POLICY_SCOPE)
++
++elseif(PAINTSPLASH_WUA_EXTRACT OR PAINTSPLASH_RECOMP_TOOL)
++  include(cmake/host_tools.cmake NO_POLICY_SCOPE)
 +
  elseif(WIN32 OR (PAINTSPLASH_DESKTOP AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")))
    include(cmake/desktop.cmake NO_POLICY_SCOPE)
@@ -1698,12 +1703,76 @@ index 49cdfaf3..00000000 100644
 +    } else if (!indices.n) {
          vkCmdDraw(cmd, count, instances, baseVertex, 0);
      } else {
+diff --git a/runtime/src/recomp/compile.cpp b/runtime/src/recomp/compile.cpp
+index 00000000..00000000 100644
+--- a/runtime/src/recomp/compile.cpp
++++ b/runtime/src/recomp/compile.cpp
+@@ -9,7 +9,10 @@
+ #if defined(__aarch64__) && defined(__linux__)
+ #include <sys/auxv.h>
+ #endif
+-#include <dirent.h>
++// ColorThatIOS finale: std::filesystem instead of <dirent.h> (Windows
++// host tool). <sys/wait.h>/<unistd.h> stay: the Windows build is
++// mingw-w64 (cmake/windows.cmake), which provides waitpid/kill/usleep
++// declarations; platform_windows.cpp implements the missing pieces.
+ #include <fcntl.h>
+ #include <signal.h>
+ #ifdef _WIN32
+@@ -33,6 +35,7 @@
+ #include <deque>
+ #include <fstream>
+ #include <map>
++#include <filesystem>
+ #include <set>
+ #include <sstream>
+ #include <thread>
+@@ -198,12 +201,10 @@ bool object_whole(const std::string& dir, const std::string& name) {
+ std::string find_object(const std::string& dir, const std::string& from) {
+     std::string found;
+-    if (DIR* d = opendir(dir.c_str())) {
+-        while (dirent* e = readdir(d)) {
+-            const std::string n = e->d_name;
+-            if (n.compare(0, kFromLength, "m_" + from) == 0 && object_whole(dir, n) && (found.empty() || n < found)) found = n;
+-        }
+-        closedir(d);
+-    }
++    std::error_code ec;
++    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
++        const std::string n = e.path().filename().string();
++        if (n.compare(0, kFromLength, "m_" + from) == 0 && object_whole(dir, n) && (found.empty() || n < found)) found = n;
++    }
+     return found;
+ }
+ 
+@@ -603,13 +604,11 @@ struct ChildResult {
+ #endif
+ 
+ void remove_partial_files(const std::string& dir) {
+-    if (DIR* d = opendir(dir.c_str())) {
+-        while (dirent* e = readdir(d)) {
+-            std::string n = e->d_name;
+-            if (n.size() > 5 && n.compare(n.size() - 5, 5, ".part") == 0) unlink((dir + "/" + n).c_str());
+-        }
+-        closedir(d);
+-    }
++    std::error_code ec;
++    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
++        std::string n = e.path().filename().string();
++        if (n.size() > 5 && n.compare(n.size() - 5, 5, ".part") == 0) unlink((dir + "/" + n).c_str());
++    }
+ }
+ }
+ 
 diff --git a/runtime/tools/recomp_llvm.cpp
 index 00000000..00000000 100644
 --- a/runtime/tools/recomp_llvm.cpp
 +++ b/runtime/tools/recomp_llvm.cpp
-@@ -1,18 +1,128 @@
- #include <dirent.h>
+@@ -1,18 +1,130 @@
+-#include <dirent.h>
++// ColorThatIOS finale: std::filesystem instead of <dirent.h> so the
++// host tool builds on Windows (mingw) as well as Linux/macOS.
++#include <filesystem>
  
  #include <algorithm>
  #include <cstdio>
@@ -1831,7 +1900,7 @@ index 00000000..00000000 100644
 +           prog.imports.size(), prog.entry, outPath.c_str());
 +    return true;
 +}
-@@ -19,34 +129,50 @@
+@@ -19,34 +129,79 @@
 -
 -int main(int argc, char** argv) {
 -    if (argc < 5) {
@@ -1847,6 +1916,29 @@ index 00000000..00000000 100644
 +    // ColorThatIOS finale: --emit-table=PATH may appear anywhere; the
 +    // remaining arguments keep their original positional meaning.
 +    std::vector<std::string> args(argv + 1, argv + argc);
++#ifdef _WIN32
++    // --prepare-part RPX OPS_BC HOOKS_DIR OUTDIR WORK JOBS OPT MEMORY INDEX
++    if (args.size() == 10 && args[0] == "--prepare-part") {
++        recomp::CompileOptions wopt;
++        wopt.rpxPath = args[1];
++        wopt.opsBitcode = slurp(args[2]);
++        std::vector<std::string> hookFiles;
++        std::error_code ec;
++        for (const auto& e : std::filesystem::directory_iterator(args[3], ec)) {
++            std::string n = e.path().filename().string();
++            if ((n == "hooks.txt" || n.rfind("hooks_", 0) == 0) && n.size() > 4 && n.compare(n.size() - 4, 4, ".txt") == 0)
++                hookFiles.push_back(n);
++        }
++        std::sort(hookFiles.begin(), hookFiles.end());
++        for (const std::string& f : hookFiles) wopt.hooksText += slurp(args[3] + "/" + f) + "\n# builds-reset\n";
++        wopt.outDir = args[4];
++        wopt.cpu = "generic";
++        wopt.moduleSize = strtoul(args[5].c_str(), nullptr, 10);
++        wopt.jobs = (unsigned)strtoul(args[6].c_str(), nullptr, 10);
++        wopt.optLevel = atoi(args[7].c_str());
++        return recomp::compile_part(wopt, (size_t)atoll(args[9].c_str()), args[8]) ? 0 : 1;
++    }
++#endif
 +    std::string emitTablePath;
 +    for (size_t i = 0; i < args.size();) {
 +        if (args[i].rfind("--emit-table=", 0) == 0) {
@@ -1862,15 +1954,22 @@ index 00000000..00000000 100644
 +    opt.rpxPath = args[0];
 +    opt.opsBitcode = slurp(args[1]);
 +    std::string hooksDir = args[2];
-     std::vector<std::string> hookFiles;
-     if (DIR* d = opendir(hooksDir.c_str())) {
-         while (dirent* e = readdir(d)) {
-             std::string n = e->d_name;
-             if ((n == "hooks.txt" || n.rfind("hooks_", 0) == 0) && n.size() > 4 && n.compare(n.size() - 4, 4, ".txt") == 0)
-                 hookFiles.push_back(n);
-         }
-         closedir(d);
-     }
+-    std::vector<std::string> hookFiles;
+-    if (DIR* d = opendir(hooksDir.c_str())) {
+-        while (dirent* e = readdir(d)) {
+-            std::string n = e->d_name;
+-            if ((n == "hooks.txt" || n.rfind("hooks_", 0) == 0) && n.size() > 4 && n.compare(n.size() - 4, 4, ".txt") == 0)
+-                hookFiles.push_back(n);
+-        }
+-        closedir(d);
+-    }
++    std::vector<std::string> hookFiles;
++    std::error_code ec;
++    for (const auto& e : std::filesystem::directory_iterator(hooksDir, ec)) {
++        std::string n = e.path().filename().string();
++        if ((n == "hooks.txt" || n.rfind("hooks_", 0) == 0) && n.size() > 4 && n.compare(n.size() - 4, 4, ".txt") == 0)
++            hookFiles.push_back(n);
++    }
      std::sort(hookFiles.begin(), hookFiles.end());
      for (const std::string& f : hookFiles)
          opt.hooksText += slurp(hooksDir + "/" + f) + "\n# builds-reset\n";
@@ -1889,6 +1988,14 @@ index 00000000..00000000 100644
 +    // much lower compile memory than the O3 default (compile.h).
 +    if (args.size() > 6) opt.optLevel = atoi(args[6].c_str());
 +    if (opt.optLevel < 0 || opt.optLevel > 3) { fprintf(stderr, "opt-level must be 0-3\n"); return 2; }
++#ifdef _WIN32
++    // Worker protocol (compile.cpp start lambda, build_code.cpp):
++    // opt.worker + {memory, index} is the child argv; main() dispatch
++    // below reconstructs the same options and calls compile_part().
++    // Without this, Windows jobs>1 spawn children with empty argv.
++    opt.worker = {"--prepare-part", opt.rpxPath, args[1], hooksDir, opt.outDir,
++                  std::to_string(opt.moduleSize), std::to_string(opt.jobs), std::to_string(opt.optLevel)};
++#endif
 +    recomp::CompileResult res;
 +    std::string err;
 +    bool ok = recomp::compile_game(opt, res, err);
@@ -1902,5 +2009,181 @@ index 00000000..00000000 100644
 +           ok ? "" : ": ", ok ? "" : err.c_str());
 +    if (ok && !emitTablePath.empty()) ok = emit_table(opt.rpxPath, emitTablePath, err);
 +    if (!ok && !err.empty()) fprintf(stderr, "%s\n", err.c_str());
++    return ok ? 0 : 1;
++}
+diff --git a/cmake/host_tools.cmake b/cmake/host_tools.cmake
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/cmake/host_tools.cmake
+@@ -0,0 +1,71 @@
++# ColorThatIOS finale host tools (no game code; run locally by builder):
++#   PAINTSPLASH_WUA_EXTRACT=ON  wua_extract (.wua -> code/main.rpx, no LLVM)
++#   PAINTSPLASH_RECOMP_TOOL=ON  recomp_llvm host tool (LLVM 23.1.8),
++#                               incl. Windows (mingw) build with worker
++#                               self-invocation; PAINTSPLASH_RECOMP_TARGET
++#                               ios|aarch64|x86_64 selects emitted objects.
++# Included from the top-level CMakeLists branch before the desktop app,
++# so a Windows configure with these options builds tools, not the app.
++if(WIN32)
++  include(cmake/windows.cmake NO_POLICY_SCOPE)  # zlib_static, windows_program()
++else()
++  find_package(ZLIB REQUIRED)
++endif()
++
++if(PAINTSPLASH_WUA_EXTRACT)
++  set(WUA_EXTRACT_SOURCES runtime/tools/wua_extract.cpp runtime/src/disc/wua.cpp runtime/src/sha256.cpp)
++  if(WIN32)
++    # wua.cpp uses pread/fsync/mkdir/sync: platform_windows.cpp + posix.h
++    list(APPEND WUA_EXTRACT_SOURCES runtime/src/platform_windows.cpp runtime/src/crash_info.cpp)
++  endif()
++  add_executable(wua_extract ${WUA_EXTRACT_SOURCES})
++  target_include_directories(wua_extract PRIVATE runtime/include runtime/src)
++  target_link_libraries(wua_extract PRIVATE zstd_dec)
++  if(WIN32)
++    windows_program(wua_extract)
++  endif()
++endif()
++
++if(PAINTSPLASH_RECOMP_TOOL)
++  if(WIN32 AND NOT PAINTSPLASH_LLVM_DIR)
++    set(PAINTSPLASH_LLVM_DIR ${CMAKE_SOURCE_DIR}/build/llvm-windows/install CACHE PATH "LLVM (tools/windows/build-llvm.sh)")
++  endif()
++  if(PAINTSPLASH_LLVM_DIR)
++    find_package(LLVM REQUIRED CONFIG PATHS ${PAINTSPLASH_LLVM_DIR}/lib/cmake/llvm NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
++  else()
++    find_package(LLVM REQUIRED CONFIG)
++  endif()
++  if(NOT LLVM_PACKAGE_VERSION STREQUAL "23.1.8")
++    message(FATAL_ERROR "recomp_llvm needs LLVM 23.1.8, found ${LLVM_PACKAGE_VERSION}")
++  endif()
++  set(PAINTSPLASH_RECOMP_TARGET aarch64 CACHE STRING "CPU recomp_llvm compiles for: aarch64, x86_64 or ios (arm64-apple-ios17.0 Mach-O objects)")
++  include(cmake/recomp_inputs.cmake)
++  llvm_map_components_to_libnames(PAINTSPLASH_LLVM_LIBS core bitreader bitwriter passes ${RECOMP_LLVM_TARGET} target mc)
++  # RODATA_SECTION/SYMBOL_PREFIX are set in the top-level CMakeLists:
++  # .rodata (Linux), .rdata,"dr" (Windows COFF), __TEXT,__const + _ (Apple)
++  file(WRITE ${CMAKE_BINARY_DIR}/recomp_maps.S
++"    .section ${RODATA_SECTION}
++    .balign 16
++    .global ${SYMBOL_PREFIX}paintsplash_release_cs_eur, ${SYMBOL_PREFIX}paintsplash_release_cs_eur_end
++${SYMBOL_PREFIX}paintsplash_release_cs_eur: .incbin \"${CMAKE_SOURCE_DIR}/tools/recomp/release_cs_eur.txt\"
++${SYMBOL_PREFIX}paintsplash_release_cs_eur_end:
++")
++  set_source_files_properties(${CMAKE_BINARY_DIR}/recomp_maps.S PROPERTIES OBJECT_DEPENDS
++      "${CMAKE_SOURCE_DIR}/tools/recomp/release_cs_eur.txt")
++  set(RECOMP_LLVM_SOURCES runtime/tools/recomp_llvm.cpp runtime/src/recomp/program.cpp runtime/src/recomp/decode.cpp
++                          runtime/src/recomp/emit.cpp runtime/src/recomp/locals.cpp runtime/src/recomp/compile.cpp
++                          runtime/src/recomp/codegen.cpp runtime/src/release.cpp runtime/src/disc/crypto.cpp
++                          runtime/src/gameid.cpp runtime/src/sha256.cpp ${CMAKE_BINARY_DIR}/recomp_maps.S)
++  if(WIN32)
++    # compile.cpp worker protocol: platform::start_child/share_memory,
++    # child_memory/available_memory, posix.h shims (windows_program)
++    list(APPEND RECOMP_LLVM_SOURCES runtime/src/platform_windows.cpp runtime/src/crash_info.cpp)
++  endif()
++  add_executable(recomp_llvm ${RECOMP_LLVM_SOURCES})
++  target_compile_definitions(recomp_llvm PRIVATE PAINTSPLASH_RELEASE_MAPS=1 ${RECOMP_TARGET_DEFINE})
++  target_include_directories(recomp_llvm PRIVATE runtime/include runtime/src ${LLVM_INCLUDE_DIRS})
++  target_link_libraries(recomp_llvm PRIVATE ${PAINTSPLASH_LLVM_LIBS} ZLIB::ZLIB)
++  if(WIN32)
++    windows_program(recomp_llvm)
++  endif()
++endif()
+diff --git a/runtime/tools/wua_extract.cpp b/runtime/tools/wua_extract.cpp
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/runtime/tools/wua_extract.cpp
+@@ -0,0 +1,93 @@
++// ColorThatIOS finale host tool: extract the builder's own .wua locally.
++// recomp_llvm takes an RPX, not a .wua; this produces code/main.rpx
++// (and, by default, the full game tree) on the builder's PC. The dump
++// and extracted files never leave that machine. No LLVM needed.
++//
++// usage: wua_extract [--list] [--rpx-only] ARCHIVE.wua OUTDIR
++//   --list      print title id and file list, extract nothing
++//   --rpx-only  extract only code/main.rpx (extract_some; capped at
++//               128 MiB total by disc::Archive, fails if larger)
++// Default: full extraction with SHA-256 verification (disc::Archive::
++// extract), producing OUTDIR/code/main.rpx + content/ + meta/.
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstring>
++#include <string>
++
++#include "disc/wua.h"
++
++#ifndef O_BINARY
++#define O_BINARY 0
++#endif
++
++int main(int argc, char** argv) {
++    bool list = false, rpxOnly = false;
++    std::string archivePath, outDir;
++    for (int i = 1; i < argc; i++) {
++        if (!strcmp(argv[i], "--list")) list = true;
++        else if (!strcmp(argv[i], "--rpx-only")) rpxOnly = true;
++        else if (archivePath.empty()) archivePath = argv[i];
++        else if (outDir.empty()) outDir = argv[i];
++        else {
++            fprintf(stderr, "usage: %s [--list] [--rpx-only] ARCHIVE.wua OUTDIR\n", argv[0]);
++            return 2;
++        }
++    }
++    if (archivePath.empty() || (!list && outDir.empty())) {
++        fprintf(stderr, "usage: %s [--list] [--rpx-only] ARCHIVE.wua OUTDIR\n", argv[0]);
++        return 2;
++    }
++    int fd = open(archivePath.c_str(), O_RDONLY | O_BINARY);
++    if (fd < 0) {
++        fprintf(stderr, "cannot open %s\n", archivePath.c_str());
++        return 1;
++    }
++    disc::Archive archive;
++    std::string err;
++    if (!archive.open(fd, err)) {
++        fprintf(stderr, "%s: %s\n", archivePath.c_str(), err.c_str());
++        close(fd);
++        return 1;
++    }
++    printf("title id: %s\n", archive.title_id().empty() ? "(unknown)" : archive.title_id().c_str());
++    bool haveRpx = false;
++    for (const disc::Archive::File& f : archive.files()) {
++        if (list) printf("%12llu  %s\n", (unsigned long long)f.size, f.path.c_str());
++        if (f.path == "code/main.rpx") haveRpx = true;
++    }
++    if (!haveRpx) {
++        fprintf(stderr, "archive has no code/main.rpx; run with --list to see its contents\n");
++        close(fd);
++        return 1;
++    }
++    if (list) {
++        close(fd);
++        return 0;
++    }
++    bool ok;
++    if (rpxOnly) {
++        ok = archive.extract_some(outDir, [](const std::string& p) { return p == "code/main.rpx"; },
++                                  [] { return false; });
++        if (!ok) fprintf(stderr, "extracting code/main.rpx failed (too large for --rpx-only? try full extraction)\n");
++    } else {
++        uint64_t lastPct = ~0ull;
++        ok = archive.extract(outDir,
++                             [&](uint64_t done, uint64_t total) {
++                                 uint64_t pct = total ? done * 100 / total : 100;
++                                 if (pct != lastPct) {
++                                     lastPct = pct;
++                                     printf("\rextracting: %llu%%", (unsigned long long)pct);
++                                     fflush(stdout);
++                                 }
++                                 return true;
++                             },
++                             err);
++        printf("\n");
++        if (!ok) fprintf(stderr, "%s\n", err.c_str());
++    }
++    close(fd);
++    if (ok) printf("extracted to %s (code/main.rpx ready for recomp_llvm)\n", outDir.c_str());
 +    return ok ? 0 : 1;
 +}

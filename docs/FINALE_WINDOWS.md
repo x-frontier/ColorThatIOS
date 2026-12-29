@@ -48,34 +48,40 @@ Not yet proven: CI compile of the tool with `PAINTSPLASH_RECOMP_TARGET=ios`
 
 ## Still to build
 
-### 1. Windows port of `recomp_llvm`
+### 1. Windows port of `recomp_llvm` — groundwork in patch (2026-12-29)
 
-Today the tool builds only in the Linux CMake branch. Known blockers:
+Implemented in the patch, not yet CI-proven:
 
-- `runtime/tools/recomp_llvm.cpp` includes `<dirent.h>` for hooks-dir
-  listing — replace with `std::filesystem::directory_iterator`
-  (C++20, portable) or a `_WIN32` `FindFirstFile` path.
-- `runtime/src/recomp/compile.cpp` includes `<sys/wait.h>` /
-  `<unistd.h>` unconditionally (per audit; verify exact lines before
-  editing) — guard with `#ifndef _WIN32`.
-- Worker protocol: on Windows, `compile.cpp` spawns child processes via
-  `platform::start_child` + shared memory and re-enters through
-  `compile_part()` (`compile.h`, `_WIN32` only). The standalone tool's
-  `main` must set `CompileOptions::worker` to self-invocation arguments
-  and dispatch to `compile_part()` when invoked as a worker, the way the
-  desktop app does. Exact worker argument format must be read from
-  `compile.cpp`/`desktop` sources — do not invent it.
-- Release-map `.incbin`: the Linux branch writes `recomp_maps.S` with
-  `.section .rodata`; Windows COFF needs `.rdata` (cf. `RODATA_SECTION`
-  in top-level `CMakeLists.txt`: `.rdata,"dr"` on WIN32). Symbol naming
-  (leading underscore) also differs — verify against how
-  `PAINTSPLASH_RELEASE_MAPS` consumers declare the symbols.
-- CMake: add a Windows host-tool branch (or generalize the Linux branch
-  to `Linux OR WIN32` with the section/symbol differences above),
-  requiring LLVM exactly 23.1.8 with AArch64 codegen, zlib.
+- `cmake/host_tools.cmake` + options `PAINTSPLASH_WUA_EXTRACT` /
+  `PAINTSPLASH_RECOMP_TOOL`: branch before the desktop app, so a
+  Windows configure builds tools only. Windows uses the existing
+  mingw setup (`cmake/windows.cmake`: `windows_program()`, posix.h
+  shim, zlib_static) and links `platform_windows.cpp` + `crash_info.cpp`
+  for `platform::start_child`/shared-memory/child-memory.
+- `<dirent.h>` replaced with `std::filesystem::directory_iterator` in
+  `runtime/tools/recomp_llvm.cpp` (hooks listing) and
+  `runtime/src/recomp/compile.cpp` (`find_object`,
+  `remove_partial_files`). `<sys/wait.h>`/`<unistd.h>` stay: the
+  Windows build is mingw-w64, which provides waitpid/kill/usleep
+  declarations; `platform_windows.cpp` implements the missing pieces.
+- Worker protocol verified from source (`build_code.cpp`:
+  `opt.worker = {"--prepare-part", packs_dir, gameDir, outDir}`;
+  `compile.cpp` appends `{memory, index}`; desktop `main` dispatches
+  `argc == 7`). The tool now sets
+  `opt.worker = {"--prepare-part", RPX, OPS_BC, HOOKS_DIR, OUTDIR,
+  WORK, JOBS, OPT}` on `_WIN32` and dispatches that form (10 args after
+  the program name, memory+index last) to
+  `recomp::compile_part(opt, index, memory)`, reconstructing hooks
+  text exactly as the parent does.
+- Release-map `.incbin` in `host_tools.cmake` uses the existing
+  `RODATA_SECTION`/`SYMBOL_PREFIX` variables (`.rdata,"dr"` on
+  Windows, `.rodata` on Linux, `__TEXT,__const` + `_` on Apple).
 - `EmitDwarfUnwind`: `codegen.cpp` sets it `Always` only for macOS.
   Whether iOS objects need it for backtraces/EH is unverified — decide
   by spike (link + crash-backtrace test), not by guessing.
+- Unverified: Windows LLVM 23.1.8 install layout
+  (`build/llvm-windows/install`, as desktop), mingw compile of the
+  tool, worker spawn on a real Windows PC, RAM/time (below).
 
 RAM/time on the 1 GB PC is the main risk: per-worker estimate is
 160 MB + 8 bytes/work-unit (`runtime/src/recomp/jobs.h`); default module
@@ -86,17 +92,26 @@ every module size, fallbacks are AOT-compile on the iPhone and export
 objects (larger engineering: LLVM-for-iOS + fork→threads) or a
 borrowed/rented Mac (`docs/BUILD_WITHOUT_MAC.md`).
 
-### 2. `.wua` → `main.rpx` extractor
+### 2. `.wua` → `main.rpx` extractor — implemented in patch (2026-12-29)
 
-`recomp_llvm` takes an RPX, not a `.wua`. Upstream already parses `.wua`:
-`runtime/src/disc/wua.h` (`disc::Archive::open(fd, err)`,
-`files()`, `extract_some(outDir, want, stop)`, `extract(...)`).
-Plan: small host tool `wua_extract` linking `runtime/src/disc/wua.cpp`
-+ vendored zstd (`zstd_dec` target) that opens the builder's `.wua`,
-lists files, and extracts only `code/main.rpx` (verify exact in-archive
-path from a real dump listing; do not assume). Actions builds the
-binary; it runs locally. Also verify title ID / EUR v0 identity before
-recompilation (release map + hash check, as the shell staging does).
+`runtime/tools/wua_extract.cpp` (option `PAINTSPLASH_WUA_EXTRACT`, no
+LLVM; links `disc/wua.cpp` + `sha256.cpp` + `zstd_dec`, plus
+`platform_windows.cpp`/`crash_info.cpp` on Windows for
+pread/fsync/mkdir/sync):
+
+```
+wua_extract [--list] [--rpx-only] ARCHIVE.wua OUTDIR
+```
+
+In-archive path `code/main.rpx` is verified from `wua.cpp` itself
+(title directory stripped in `Archive::open`, `code/*.rpx` ranking
+prefers `code/main.rpx`). Default is full extraction with SHA-256
+verification (`Archive::extract`); `--rpx-only` uses `extract_some`
+(capped at 128 MiB total inside `disc::Archive` — if `main.rpx`
+exceeds that it fails and full extraction is the fallback; actual
+RPX size unverified). Title ID is printed; EUR v0 identity is still
+enforced downstream by `recomp_llvm`'s release check
+(`gameid::select`). Not yet CI-proven on Windows/Linux.
 
 In-app extraction is separate and now wired (2026-12-29): the shell
 stages `Game/game.wua`; on launch with no extracted tree it calls
