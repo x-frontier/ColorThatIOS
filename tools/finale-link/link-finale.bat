@@ -87,7 +87,13 @@ if not "%GAME_OBJ_DIR%"=="" (
   echo ==^> game objects linked locally only, never uploaded
 )
 set REG_OBJECTS=
-if not "%REGISTRATION_O%"=="" set REG_OBJECTS="%REGISTRATION_O%"
+if not "%REGISTRATION_O%"=="" (
+  if not exist "%REGISTRATION_O%" (
+    echo ERROR: REGISTRATION_O not found: %REGISTRATION_O% 1>&2
+    exit /b 1
+  )
+  set REG_OBJECTS="%REGISTRATION_O%"
+)
 
 rem Every generated .tbd, passed explicitly: no SDK content involved.
 set TBDS=
@@ -120,8 +126,15 @@ if errorlevel 1 (
   exit /b 1
 )
 
-rem Link-map sanity: bridge symbols must have survived dead-strip.
-for %%S in (ps_ios_start ps_ios_extract_wua g_recomp_funcs) do (
+rem Link-map sanity: every force-kept symbol must have survived
+rem dead-strip (same list as FORCE_KEEP above; link-finale.sh checks
+rem its full list too).
+for %%S in (ps_ios_start ps_ios_started ps_ios_set_surface ^
+  ps_ios_set_layout ps_ios_set_pad ps_ios_set_touch ps_ios_set_paused ^
+  ps_ios_memory_warning ps_ios_save_on_leave ps_ios_writes_pending ^
+  ps_ios_set_resolution_scale ps_ios_extract_wua ^
+  g_recomp_funcs g_recomp_func_count g_recomp_imports ^
+  g_recomp_import_count g_recomp_entry_point) do (
   findstr /c:"_%%S" "%WORK%\link-map.txt" >nul || (
     echo ERROR: _%%S missing from link map -- force-keep failed 1>&2
     exit /b 1

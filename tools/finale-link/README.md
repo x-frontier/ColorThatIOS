@@ -84,6 +84,8 @@ the ESign-signed app will not launch.
 python3 tools/finale-link/tests/test_generate_stubs.py
 python3 tools/finale-link/tests/test_check_info_plist.py
 python3 tools/finale-link/tests/test_bridge_consistency.py
+python3 tools/finale-link/tests/test_framework_consistency.py
+python3 tools/finale-link/tests/test_finale_script_parity.py
 ```
 
 Synthetic `nm` output only; no SDK, dump, or game code involved.
