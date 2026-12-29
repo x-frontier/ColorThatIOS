@@ -46,7 +46,7 @@ new file mode 100644
 index 00000000..39cf093b
 --- /dev/null
 +++ b/cmake/ios.cmake
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,151 @@
 +# iOS target (PAINTSPLASH_IOS=ON): static runtime library for
 +# arm64-apple-ios, linked into the app shell at the finale together with
 +# game objects precompiled on a Mac the builder controls.
@@ -56,7 +56,9 @@ index 00000000..39cf093b
 +#   - self-updater (runtime/src/desktop/updater.cpp et al.): updates mean
 +#     rebuilding/re-signing; nothing downloads code at runtime.
 +#   - FFmpeg (cmake/ffmpeg.cmake): movies go through VideoToolbox
-+#     (runtime/src/ios/movie_videotoolbox.cpp, currently a stub).
++#     (runtime/src/ios/movie_videotoolbox.cpp). PAINTSPLASH_FFMPEG is
++#     defined below only to enable the MovieDecoder seam in
++#     hle/h264_dec.cpp; no FFmpeg is linked on iOS.
 +#   - desktop main/menu UI: the SwiftUI shell owns lifecycle; SDL3 runs
 +#     window/input/audio. Entry-point wiring is Phase 3 work.
 +# Compile-check only in CI: a static library, no game code, no IPA.
@@ -163,7 +165,7 @@ index 00000000..39cf093b
 +  VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1
 +  VMA_VULKAN_VERSION=1001000
 +  PAINTSPLASH_TARGET_IOS="${CMAKE_OSX_DEPLOYMENT_TARGET}"
-+  PAINTSPLASH_NO_UPDATER=1 PAINTSPLASH_NO_FFMPEG=1)
++  PAINTSPLASH_NO_UPDATER=1 PAINTSPLASH_FFMPEG=1)
 +target_compile_options(paintsplash_runtime PRIVATE -Wall -Wno-unused-function
 +  -Wno-unused-variable -Wno-unused-private-field -Wno-nullability-completeness
 +  -Wno-mismatched-tags -ffp-contract=off)
@@ -218,29 +220,329 @@ index 00000000..00000000 100644
    set(RECOMP_OPS_FLAGS --target=x86_64-linux-android30 -march=x86-64-v2)
 diff --git a/runtime/src/ios/movie_videotoolbox.cpp b/runtime/src/ios/movie_videotoolbox.cpp
 new file mode 100644
-index 00000000..82c10b14
+index 00000000..00000000
 --- /dev/null
 +++ b/runtime/src/ios/movie_videotoolbox.cpp
-@@ -0,0 +1,20 @@
-+// iOS movie decoding: VideoToolbox instead of FFmpeg (decision stub).
+@@ -0,0 +1,320 @@
++// iOS movie decoding: VideoToolbox H.264 decoder (Phase 3).
 +//
-+// Desktop uses FFmpeg 9.1 shared libs (LGPL) via
-+// runtime/src/desktop/movie_decoder.cpp. On iOS v1 we avoid cross-building
-+// FFmpeg: Color Splash movies are H.264-class, and VideoToolbox
-+// (VTDecompressionSession) + AVFoundation cover H.264/AAC with zero bundle
-+// cost. Exact container/codec details are unverified until a dump is
-+// inspected on the finale Mac; if VideoToolbox cannot handle a stream,
-+// fall back to a minimal static FFmpeg (h264/aac only) and record the
-+// LGPL source offer in NOTICE.
++// Seam contract, verified from upstream source (pinned 34b382e):
++//  - hle/h264_dec.cpp feedMovie() opens MovieDecoder with head =
++//    cached SPS + cached PPS, each prefixed with 00 00 00 01, then feeds
++//    each access unit as raw Annex B H.264 (start-code delimited NALs)
++//    with pts in microseconds. There is no container to demux: the game
++//    hands the HLE raw H264DEC bitstream units.
++//  - desktop/movie_decoder.cpp (FFmpeg) is the reference behaviour:
++//    extradata = head, apply_cropping = 0 (coded macroblock size out),
++//    one thread, output YUV420P/YUVJ420P three planes, pts preserved,
++//    B-frame reordering handled by the decoder queue.
++//  - h264_dec.cpp copies planes[0..2] with strides into guest NV12 and
++//    matches pictures to pending frames by exact pts; a picture whose
++//    width/height differ from the SPS-coded size becomes a black frame.
 +//
-+// This stub satisfies the MovieDecoder seam so the iOS runtime library
-+// links; open() returns nullptr (no movie) until the real
-+// VTDecompressionSession implementation lands in Phase 3. Boot-to-title
-+// must not depend on movies playing.
++// This implementation therefore:
++//  - parses Annex B NALs, builds a CMVideoFormatDescription from
++//    SPS/PPS (from head, or in-band if head was empty), converts slice
++//    NALs to AVCC length-prefixed form for VTDecompressionSession;
++//  - requests NV12 (420YpCbCr8BiPlanarVideoRange) pixel buffers and
++//    deinterleaves UV into owned I420 planes on next() (CPU copy; a
++//    zero-copy IOSurface/Metal path is a later optimisation);
++//  - pads to the SPS coded size (parsed via hle/h264_sps.h) if
++//    VideoToolbox returns cropped display dimensions, matching
++//    FFmpeg's apply_cropping = 0. Crop offset is assumed top-left;
++//    non-zero crop offsets are unverified against a real dump.
++//  - recreates the session if SPS/PPS change mid-stream, buffers units
++//    until SPS/PPS arrive, and logs + fails the feed on VT errors so
++//    h264_dec.cpp ends the movie cleanly instead of hanging.
++//
++// Gating: cmake/ios.cmake defines PAINTSPLASH_FFMPEG=1 to enable the
++// MovieDecoder seam in hle/h264_dec.cpp; no FFmpeg is linked on iOS,
++// this unit provides MovieDecoder::open. Desktop/Android are unchanged
++// (this file is only in the iOS source list).
 +#include "../hle/movie_decoder.h"
++#include "../hle/h264_sps.h"
 +
-+std::unique_ptr<MovieDecoder> MovieDecoder::open(const std::vector<uint8_t>&) {
-+    return nullptr;  // TODO(ios): VTDecompressionSession H.264 decoder
++#include <CoreMedia/CoreMedia.h>
++#include <CoreVideo/CoreVideo.h>
++#include <VideoToolbox/VideoToolbox.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <utility>
++#include <vector>
++
++namespace {
++
++void log_line(const char* what, OSStatus status) {
++    static int shown = 0;
++    if (shown++ < 8) std::fprintf(stderr, "[h264] VideoToolbox %s failed: %d\n", what, static_cast<int>(status));
++}
++
++struct Nal {
++    uint8_t type = 0;
++    const uint8_t* data = nullptr;
++    size_t size = 0;
++};
++
++// Split Annex B into NAL units (payload without start codes). Trailing
++// zero bytes before the next start code are trimmed, as decoders expect.
++std::vector<Nal> split_annex_b(const uint8_t* data, size_t size) {
++    std::vector<Nal> out;
++    size_t i = 0;
++    auto start_code_len = [&](size_t at) -> size_t {
++        if (at + 3 <= size && data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 1) return 3;
++        if (at + 4 <= size && data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 0 && data[at + 3] == 1) return 4;
++        return 0;
++    };
++    while (i < size) {
++        size_t sc = start_code_len(i);
++        if (!sc) { i++; continue; }
++        size_t begin = i + sc;
++        size_t end = size;
++        for (size_t j = begin; j + 3 <= size; j++) {
++            if (start_code_len(j)) { end = j; break; }
++        }
++        size_t trimmed = end;
++        while (trimmed > begin && data[trimmed - 1] == 0) trimmed--;
++        if (trimmed > begin) out.push_back({static_cast<uint8_t>(data[begin] & 0x1Fu), data + begin, trimmed - begin});
++        i = end;
++    }
++    return out;
++}
++
++struct Decoded {
++    int64_t pts = 0;
++    uint32_t width = 0, height = 0;  // coded size reported to caller
++    std::vector<uint8_t> y, u, v;
++};
++
++struct CallbackContext {
++    int64_t pts = 0;
++};
++
++class VideoToolbox final : public MovieDecoder {
++  public:
++    ~VideoToolbox() override { teardown(); }
++
++    bool feed(const std::vector<uint8_t>& unit, int64_t pts) override {
++        std::vector<Nal> nals = split_annex_b(unit.data(), unit.size());
++        bool params_changed = false;
++        for (const Nal& nal : nals) {
++            if (nal.type == 7) params_changed |= set_param(sps_, nal);
++            else if (nal.type == 8) params_changed |= set_param(pps_, nal);
++        }
++        if (params_changed && session_) teardown_session();
++        if (!session_ && !start_session()) {
++            // No SPS/PPS yet: buffer the unit (bounded) and retry on the
++            // next feed, rather than failing the movie.
++            if (pending_units_.size() < 64) pending_units_.emplace_back(unit, pts);
++            else std::fprintf(stderr, "[h264] VideoToolbox: no SPS/PPS, dropping unit\n");
++            return true;
++        }
++        for (auto& pending : pending_units_)
++            if (!decode_unit(pending.first, pending.second)) return false;
++        pending_units_.clear();
++        return decode_unit(unit, pts);
++    }
++
++    void finish() override {
++        if (session_) VTDecompressionSessionWaitForAsynchronousFrames(session_);
++    }
++
++    bool next(MoviePicture& out) override {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (frames_.empty()) return false;
++        shown_ = std::move(frames_.front());
++        frames_.pop_front();
++        out.width = shown_.width;
++        out.height = shown_.height;
++        out.pts = shown_.pts;
++        out.planes[0] = shown_.y.data();
++        out.planes[1] = shown_.u.data();
++        out.planes[2] = shown_.v.data();
++        out.strides[0] = static_cast<int>(shown_.width);
++        out.strides[1] = out.strides[2] = static_cast<int>(shown_.width / 2);
++        return true;
++    }
++
++    bool init(const std::vector<uint8_t>& head) {
++        for (const Nal& nal : split_annex_b(head.data(), head.size())) {
++            if (nal.type == 7) set_param(sps_, nal);
++            else if (nal.type == 8) set_param(pps_, nal);
++        }
++        return true;  // session starts lazily once SPS/PPS are known
++    }
++
++  private:
++    static bool set_param(std::vector<uint8_t>& slot, const Nal& nal) {
++        if (slot.size() == nal.size && std::memcmp(slot.data(), nal.data, nal.size) == 0) return false;
++        slot.assign(nal.data, nal.data + nal.size);
++        return true;
++    }
++
++    bool start_session() {
++        if (sps_.empty() || pps_.empty()) return false;
++        const uint8_t* sets[2] = {sps_.data(), pps_.data()};
++        const size_t sizes[2] = {sps_.size(), pps_.size()};
++        OSStatus status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
++            kCFAllocatorDefault, 2, sets, sizes, 4, &format_);
++        if (status != noErr || !format_) { log_line("format description", status); return false; }
++
++        h264sps::SpsInfo info;
++        if (sps_.size() > 1 && h264sps::parseSps(sps_.data() + 1, sps_.size() - 1, info)) {
++            coded_width_ = info.width;
++            coded_height_ = info.height;
++        }
++
++        const void* keys[1] = {kCVPixelBufferPixelFormatTypeKey};
++        int32_t format_value = static_cast<int32_t>(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
++        CFNumberRef format_number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &format_value);
++        const void* values[1] = {format_number};
++        CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
++                                                   &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++        VTDecompressionOutputCallbackRecord callback{&VideoToolbox::on_frame, this};
++        status = VTDecompressionSessionCreate(kCFAllocatorDefault, format_, nullptr, attrs, &callback, &session_);
++        if (attrs) CFRelease(attrs);
++        if (format_number) CFRelease(format_number);
++        if (status != noErr || !session_) { log_line("session create", status); teardown_session(); return false; }
++        return true;
++    }
++
++    void teardown_session() {
++        if (session_) {
++            VTDecompressionSessionInvalidate(session_);
++            CFRelease(session_);
++            session_ = nullptr;
++        }
++        if (format_) {
++            CFRelease(format_);
++            format_ = nullptr;
++        }
++    }
++
++    void teardown() {
++        finish();
++        teardown_session();
++    }
++
++    bool decode_unit(const std::vector<uint8_t>& unit, int64_t pts) {
++        // Annex B -> AVCC: 4-byte big-endian length + NAL payload.
++        // SPS/PPS/AUD are dropped (carried by the format description);
++        // slices and SEI go through.
++        std::vector<uint8_t> avcc;
++        for (const Nal& nal : split_annex_b(unit.data(), unit.size())) {
++            if (nal.type == 7 || nal.type == 8 || nal.type == 9) continue;
++            uint32_t len = static_cast<uint32_t>(nal.size);
++            avcc.push_back(static_cast<uint8_t>(len >> 24));
++            avcc.push_back(static_cast<uint8_t>(len >> 16));
++            avcc.push_back(static_cast<uint8_t>(len >> 8));
++            avcc.push_back(static_cast<uint8_t>(len));
++            avcc.insert(avcc.end(), nal.data, nal.data + nal.size);
++        }
++        if (avcc.empty()) return true;  // parameter-only unit
++
++        CMBlockBufferRef block = nullptr;
++        OSStatus status = CMBlockBufferCreateWithMemoryBlock(
++            kCFAllocatorDefault, nullptr, avcc.size(), kCFAllocatorDefault, nullptr, 0, avcc.size(), 0, &block);
++        if (status != noErr || !block) { log_line("block buffer", status); return false; }
++        status = CMBlockBufferReplaceDataBytes(avcc.data(), block, 0, avcc.size());
++        if (status != noErr) { log_line("block copy", status); CFRelease(block); return false; }
++
++        CMSampleTimingInfo timing{};
++        timing.duration = kCMTimeInvalid;
++        timing.presentationTimeStamp = CMTimeMake(pts, 1000000);
++        timing.decodeTimeStamp = kCMTimeInvalid;
++        CMSampleBufferRef sample = nullptr;
++        status = CMSampleBufferCreateReady(kCFAllocatorDefault, block, format_, 1, 1, &timing, 0, nullptr, &sample);
++        CFRelease(block);
++        if (status != noErr || !sample) { log_line("sample buffer", status); return false; }
++
++        auto* context = new CallbackContext{pts};
++        VTDecodeInfoFlags info_flags = 0;
++        status = VTDecompressionSessionDecodeFrame(session_, sample, 0, context, &info_flags);
++        CFRelease(sample);
++        if (status != noErr) {
++            log_line("decode frame", status);
++            delete context;
++            return false;
++        }
++        return true;
++    }
++
++    static void on_frame(void* refcon, void* source_refcon, OSStatus status, VTDecodeInfoFlags,
++                         CVImageBufferRef image, CMTime, CMTime) {
++        auto* self = static_cast<VideoToolbox*>(refcon);
++        auto* context = static_cast<CallbackContext*>(source_refcon);
++        const int64_t pts = context ? context->pts : 0;
++        delete context;
++        if (status != noErr || !image) { log_line("output frame", status); return; }
++        self->store_frame(image, pts);
++    }
++
++    void store_frame(CVImageBufferRef image, int64_t pts) {
++        if (CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
++            CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
++            std::fprintf(stderr, "[h264] VideoToolbox: unexpected pixel format %u\n",
++                         static_cast<unsigned>(CVPixelBufferGetPixelFormatType(image)));
++            return;
++        }
++        if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
++        const uint32_t src_w = static_cast<uint32_t>(CVPixelBufferGetWidth(image));
++        const uint32_t src_h = static_cast<uint32_t>(CVPixelBufferGetHeight(image));
++        Decoded frame;
++        frame.pts = pts;
++        frame.width = coded_width_ ? coded_width_ : src_w;
++        frame.height = coded_height_ ? coded_height_ : src_h;
++        const uint32_t copy_w = std::min(src_w, frame.width);
++        const uint32_t copy_h = std::min(src_h, frame.height);
++        frame.y.assign(static_cast<size_t>(frame.width) * frame.height, 16);
++        frame.u.assign(static_cast<size_t>(frame.width / 2) * (frame.height / 2), 128);
++        frame.v = frame.u;
++        const uint8_t* y_src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(image, 0));
++        const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
++        for (uint32_t row = 0; row < copy_h; row++)
++            std::memcpy(frame.y.data() + static_cast<size_t>(row) * frame.width,
++                        y_src + row * y_stride, copy_w);
++        const uint8_t* uv_src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(image, 1));
++        const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
++        for (uint32_t row = 0; row < copy_h / 2; row++) {
++            const uint8_t* src_row = uv_src + row * uv_stride;
++            uint8_t* u_row = frame.u.data() + static_cast<size_t>(row) * (frame.width / 2);
++            uint8_t* v_row = frame.v.data() + static_cast<size_t>(row) * (frame.width / 2);
++            for (uint32_t x = 0; x < copy_w / 2; x++) {
++                u_row[x] = src_row[2 * x];
++                v_row[x] = src_row[2 * x + 1];
++            }
++        }
++        CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
++
++        std::lock_guard<std::mutex> lock(mutex_);
++        // VideoToolbox outputs in presentation order; insert sorted by
++        // pts anyway so next() is stable if a frame arrives late.
++        auto at = std::find_if(frames_.begin(), frames_.end(),
++                               [&](const Decoded& f) { return f.pts > pts; });
++        frames_.insert(at, std::move(frame));
++    }
++
++    std::vector<uint8_t> sps_, pps_;
++    uint32_t coded_width_ = 0, coded_height_ = 0;
++    CMVideoFormatDescriptionRef format_ = nullptr;
++    VTDecompressionSessionRef session_ = nullptr;
++    std::vector<std::pair<std::vector<uint8_t>, int64_t>> pending_units_;
++    std::mutex mutex_;
++    std::deque<Decoded> frames_;
++    Decoded shown_;
++};
++
++}  // namespace
++
++std::unique_ptr<MovieDecoder> MovieDecoder::open(const std::vector<uint8_t>& head) {
++    auto decoder = std::make_unique<VideoToolbox>();
++    if (!decoder->init(head)) return nullptr;
++    return decoder;
 +}
 diff --git a/runtime/src/ios/platform_ios.cpp b/runtime/src/ios/platform_ios.cpp
 new file mode 100644
