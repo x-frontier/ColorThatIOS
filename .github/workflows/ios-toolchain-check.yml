@@ -1,0 +1,37 @@
+name: iOS toolchain check
+
+# Proves cmake/ios.toolchain.cmake configures and builds a trivial static
+# library for arm64-apple-ios on a GitHub-hosted macOS runner.
+# Builds NO game code: no dump, no generated code, no IPA.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-toolchain-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode and CMake versions
+        run: |
+          xcodebuild -version
+          cmake --version
+
+      - name: Configure dummy project with the iOS toolchain
+        run: |
+          cmake -S cmake/toolchain-test -B build/toolchain-test -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/ios.toolchain.cmake"
+
+      - name: Build static library
+        run: cmake --build build/toolchain-test
+
+      - name: Verify arm64 iOS object
+        run: |
+          LIB="$(find build/toolchain-test -name 'libtoolchain_test.a' | head -1)"
+          echo "Built: $LIB"
+          xcrun lipo -info "$LIB"
+          xcrun lipo -info "$LIB" | grep -q arm64
