@@ -1,4 +1,4 @@
-# Paper Mario: Color Splash — Native iOS Port (Phase 1b + shell IPA)
+# Paper Mario: Color Splash — Native iOS Port (Phase 2+3 groundwork)
 
 A project to bring *Paper Mario: Color Splash* (Wii U) to iPhone/iPad as a
 **native ARM64 iOS app** — the game's own PowerPC code statically recompiled
@@ -89,8 +89,8 @@ hands. See `tools/README.md` for the stage-by-stage builder outline.
 | 0 | Audit Paint Splash for iOS; scaffold this project | **This repo** |
 | 1a | No-Mac development workflow: GitHub-hosted macOS CI for shell + upstream runtime, sideloading route, final-build options | **This repo** (`docs/BUILD_WITHOUT_MAC.md`) |
 | 1b | Finale flow documented; shell upgraded to real import/validation/controller/lifecycle code; iOS toolchain CI check; GitHub setup guide; unsigned shell-only IPA from CI for sideload testing | **This repo** — the dump-touching half (standalone `recomp_llvm` on macOS emitting iOS objects, static-link table) still needs a Mac Tiago controls at finale time |
-| 2 | Runtime on iOS: CMake iOS target for Paint Splash runtime (SDL3 + MoltenVK iOS build, FFmpeg or VideoToolbox for movies, container filesystem, lifecycle/backgrounding) | Not started |
-| 3 | Boot to title screen on device; fix MoltenVK gaps (geometry-shader rects first) | Not started |
+| 2 | Runtime on iOS: CMake iOS target for Paint Splash runtime (SDL3 + MoltenVK iOS build, FFmpeg or VideoToolbox for movies, container filesystem, lifecycle/backgrounding) | **Groundwork in repo (2026-12-29)**: SDL3+MoltenVK static-link spike (`spikes/sdl3-moltenvk/`), iOS runtime patches vs upstream `34b382e` (`patches/paintsplash/`, `git apply --check` verified), VideoToolbox decision stub, weak static recomp table. CI workflows authored; **not yet run** (workflow files need web-UI creation — connector cannot push them). Shell IPA already proven on Tiago's iPhone 13 (`.wua` import works). |
+| 3 | Boot to title screen on device; fix MoltenVK gaps (geometry-shader rects first) | Groundwork only: rect gap logged + VS-expansion design at the feature gate (not implemented); boot-to-title still needs green runtime CI, shell↔runtime entry wiring, finale precompiled objects from Tiago's own dump on a Mac he controls |
 | 4 | Playable slice: first level, touch + controller, GamePad screen layout, saves | Not started |
 | 5 | Polish: performance/thermal profiles per device, save states, builder script + docs for other users | Not started |
 
@@ -158,5 +158,8 @@ ios-shell/               SwiftUI + Metal shell: dump import/validation, controll
                          touch GamePad model, lifecycle/memory handling
 tools/                   Finale builder outline, stage A/B/C (not yet functional);
                          package-shell-ipa.sh builds the unsigned shell IPA
+spikes/sdl3-moltenvk/    Phase 2 spike: SDL3+MoltenVK static-link smoke test (iOS)
+patches/paintsplash/     Phase 2/3 patches vs upstream 34b382e (MPL-2.0):
+                         PAINTSPLASH_IOS static runtime, no LLVM/JIT/updater/FFmpeg
 NOTICE.md                Attribution and licensing notes
 ```
