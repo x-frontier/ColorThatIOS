@@ -46,7 +46,7 @@ new file mode 100644
 index 00000000..39cf093b
 --- /dev/null
 +++ b/cmake/ios.cmake
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,149 @@
 +# iOS target (PAINTSPLASH_IOS=ON): static runtime library for
 +# arm64-apple-ios, linked into the app shell at the finale together with
 +# game objects precompiled on a Mac the builder controls.
@@ -138,7 +138,11 @@ index 00000000..39cf093b
 +  runtime/src/android/game_check.cpp
 +  runtime/src/android/game_archive.cpp
 +  runtime/src/android/unpack.cpp
++  runtime/src/ios/input_ios.cpp
++  runtime/src/ios/ios_bridge.cpp
++  runtime/src/ios/load_game_code_static.cpp
 +  runtime/src/ios/movie_videotoolbox.cpp
++  runtime/src/ios/native_window_ios.cpp
 +  runtime/src/ios/platform_ios.cpp
 +  runtime/src/ios/static_recomp_table.cpp)
 +set_source_files_properties(${GX2_SOURCES} ${VK_SOURCES} ${IOS_SOURCES}
@@ -172,6 +176,26 @@ index 00000000..39cf093b
 +# NOTE: no device_recomp.cmake, no ffmpeg.cmake, no updater target.
 +# The finale link adds the precompiled game objects; their registration
 +# unit fills g_recomp_funcs/g_recomp_imports (static_recomp_table.cpp).
++
++# Link-check executable (opt-in, default OFF so existing CI is
++# unchanged): links the full runtime against the weak empty recomp
++# table with no game code, surfacing undefined symbols (native_window,
++# jni::, input::, recomp::load_game_code, desktop menu/UI references)
++# at link time instead of at the finale. The generated main references
++# the ps_ios_* bridge entry points so the linker pulls the bridge and
++# everything it depends on. Enable with -DPAINTSPLASH_IOS_LINK_CHECK=ON.
++option(PAINTSPLASH_IOS_LINK_CHECK "Link a no-game-code iOS executable to surface undefined symbols" OFF)
++if(PAINTSPLASH_IOS_LINK_CHECK)
++  file(WRITE ${CMAKE_BINARY_DIR}/ios_link_check_main.cpp
++    "#include \"ios/ios_bridge.h\"\n"
++    "int main() { return ps_ios_started() + ps_ios_writes_pending(); }\n")
++  add_executable(paintsplash_ios_link_check
++    ${CMAKE_BINARY_DIR}/ios_link_check_main.cpp)
++  target_include_directories(paintsplash_ios_link_check PRIVATE
++    runtime/include runtime/src)
++  target_link_libraries(paintsplash_ios_link_check PRIVATE
++    paintsplash_runtime)
++endif()
 diff --git a/cmake/recomp_inputs.cmake b/cmake/recomp_inputs.cmake
 index 00000000..00000000 100644
 --- a/cmake/recomp_inputs.cmake
@@ -427,6 +451,535 @@ index 00000000..3049ea25
 +__attribute__((weak)) uint32_t g_recomp_entry_point = 0;
 +
 +}  // extern "C"
+diff --git a/runtime/src/ios/input_ios.cpp b/runtime/src/ios/input_ios.cpp
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/runtime/src/ios/input_ios.cpp
+@@ -0,0 +1,88 @@
++// iOS input: the shell merges touch-strip, on-screen controls and the
++// Bluetooth controller into one Wii U GamePad state and hands it over
++// via ps_ios_set_pad/ps_ios_set_touch. Logic copied from
++// android/input_android.cpp minus JNI; keep the two in sync.
++#include <atomic>
++#include <cstdlib>
++#include <mutex>
++#include <vector>
++
++#include "../android/jni_bridge.h"
++#include "../input.h"
++#include "../runtime.h"
++
++namespace gfx { extern uint64_t current_frame(); }
++
++namespace input {
++
++static std::mutex g_mu;
++static PadState g_pad;
++static bool g_touch;
++static float g_tx, g_ty;
++// presses (and touches) that started since the game last read the pad: a
++// tap shorter than the game's 33 ms polling interval is still seen once
++static uint32_t g_latched;
++static bool g_touch_latched;
++
++void set_touch(bool down, float x, float y) {
++    std::lock_guard<std::mutex> lk(g_mu);
++    static const bool log = getenv("PAINTSPLASH_TOUCH_LOG") != nullptr;
++    if (log && down != g_touch) LOG("[touch] GamePad %s at %.3f %.3f", down ? "down" : "up", x, y);
++    if (down && !g_touch) g_touch_latched = true;
++    g_touch = down;
++    g_tx = x;
++    g_ty = y;
++}
++
++void set_pad(uint32_t buttons, float lx, float ly, float rx, float ry) {
++    std::lock_guard<std::mutex> lk(g_mu);
++    g_latched |= buttons & ~g_pad.buttons;
++    g_pad.buttons = buttons;
++    g_pad.lx = lx;
++    g_pad.ly = ly;
++    g_pad.rx = rx;
++    g_pad.ry = ry;
++}
++
++void rumble(const uint8_t* pattern, int bits) { jni::rumble(pattern, bits); }
++
++struct Press { uint64_t from, to; uint32_t bits; };
++static std::vector<Press> scripted() {
++    std::vector<Press> v;
++    if (const char* e = getenv("PAINTSPLASH_PRESS")) {
++        unsigned long long a, b; unsigned bits; int n;
++        while (sscanf(e, "%llu-%llu:%x%n", &a, &b, &bits, &n) == 3) {
++            v.push_back({a, b, bits});
++            e += n;
++            if (*e != ',') break;
++            e++;
++        }
++    }
++    return v;
++}
++
++PadState read() {
++    static const std::vector<Press> script = scripted();
++    std::unique_lock<std::mutex> lk(g_mu);
++    PadState s = g_pad;
++    s.buttons |= g_latched;
++    g_latched = 0;
++    if (!script.empty()) {
++        uint64_t frame = gfx::current_frame();
++        for (auto& p : script)
++            if (frame >= p.from && frame <= p.to) s.buttons |= p.bits;
++    }
++    s.touch = g_touch || g_touch_latched;
++    g_touch_latched = false;
++    s.tx = g_tx;
++    s.ty = g_ty;
++    lk.unlock();
++    return s;
++}
++
++bool held(uint32_t bits) {
++    std::lock_guard<std::mutex> lk(g_mu);
++    return g_pad.buttons & bits;
++}
++
++}  // namespace input
+diff --git a/runtime/src/ios/ios_bridge.cpp b/runtime/src/ios/ios_bridge.cpp
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/runtime/src/ios/ios_bridge.cpp
+@@ -0,0 +1,141 @@
++// iOS bridge implementation: see ios_bridge.h for the lifecycle model.
++// Mirrors the Android JNI entry points (android/jni_main.cpp) minus JNI:
++// start-once boot thread, surface/layout forwarding, pause/save hooks,
++// and the jni:: callbacks routed to the shell.
++#include "ios_bridge.h"
++
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++
++#include "../android/jni_bridge.h"
++#include "../gx2/gx2.h"
++#include "../input.h"
++#include "../platform.h"
++#include "../runtime.h"
++#include "../savestate.h"
++#include "../vk/vk_window.h"
++
++namespace {
++std::atomic<bool> g_started{false};
++std::mutex g_callbacks_mu;
++PsIosCallbacks g_callbacks{};
++
++bool empty(const char* s) { return !s || !*s; }
++}  // namespace
++
++namespace ps_ios {
++const PsIosCallbacks& callbacks() {
++    // Read under the mutex at registration time only; after start the
++    // struct is immutable, so returning a reference is safe for callers
++    // that copy the function pointer before invoking it.
++    return g_callbacks;
++}
++bool started() { return g_started.load(); }
++}  // namespace ps_ios
++
++extern "C" int ps_ios_start(const char* game_dir, const char* save_dir,
++                            const char* cache_dir, const char* work_dir,
++                            const PsIosCallbacks* callbacks) {
++    if (empty(game_dir) || empty(save_dir) || empty(cache_dir)) return -1;
++    if (g_started.exchange(true)) return 1;
++    if (callbacks) {
++        std::lock_guard<std::mutex> lk(g_callbacks_mu);
++        g_callbacks = *callbacks;
++    }
++    config::game_dir = game_dir;
++    config::save_dir = save_dir;
++    config::cache_dir = cache_dir;
++    // No code cache on iOS: game code is statically linked (AOT finale),
++    // never recompiled/JITLink-ed on device. code_dir stays empty so any
++    // accidental code-cache path fails loudly instead of writing objects.
++    config::code_dir.clear();
++    mkdir(config::save_dir.c_str(), 0755);
++    mkdir(config::cache_dir.c_str(), 0755);
++    if (!empty(work_dir)) {
++        mkdir(work_dir, 0755);
++        // Debug output (captures, dumps, trace files) uses relative paths.
++        if (chdir(work_dir) != 0)
++            LOG("[boot] cannot chdir to work dir %s", work_dir);
++    }
++    std::thread([] {
++        platform::set_thread_name("boot");
++        LOG("[boot] game %s, saves %s, caches %s", config::game_dir.c_str(),
++            config::save_dir.c_str(), config::cache_dir.c_str());
++        boot_runtime();   // fatal() on error (weak empty table: see
++                          // load_game_code_static.cpp)
++        gfx::init();      // create Vulkan device (MoltenVK)
++        start_game_thread();
++    }).detach();
++    return 0;
++}
++
++extern "C" int ps_ios_started(void) { return g_started.load() ? 1 : 0; }
++
++extern "C" void ps_ios_set_surface(void* ca_metal_layer, int width_px, int height_px) {
++    gfx::set_window(ps_ios::window_for_surface(ca_metal_layer, width_px, height_px));
++}
++
++extern "C" void ps_ios_set_layout(float tv_x, float tv_y, float tv_w, float tv_h,
++                                  float drc_x, float drc_y, float drc_w, float drc_h,
++                                  int drc_visible, int off_tv) {
++    gfx::set_layout({tv_x, tv_y, tv_w, tv_h}, {drc_x, drc_y, drc_w, drc_h},
++                    drc_visible != 0, off_tv != 0);
++    if (drc_w > 0 && drc_h > 0)
++        gfx::set_drc_physical((uint32_t)drc_w, (uint32_t)drc_h);
++    if (tv_w > 0 && tv_h > 0)
++        gfx::set_tv_physical((uint32_t)tv_w, (uint32_t)tv_h);
++}
++
++extern "C" void ps_ios_set_pad(uint32_t buttons, float lx, float ly, float rx, float ry) {
++    input::set_pad(buttons, lx, ly, rx, ry);
++}
++
++extern "C" void ps_ios_set_touch(int down, float x, float y) {
++    input::set_touch(down != 0, x, y);
++}
++
++extern "C" void ps_ios_set_paused(int paused) {
++    // Same sequence as Android setPaused: park guest threads, give the
++    // renderer a chance to leave under memory pressure, persist caches.
++    ss::set_pause(ss::kPauseBackground, paused != 0);
++    if (paused && g_started.load() && gfx::low_memory()) ss::wait_left(300);
++    if (paused && g_started.load()) gfx::save_caches();
++}
++
++extern "C" void ps_ios_memory_warning(void) {
++    if (!g_started.load()) return;
++    gfx::trim_memory();
++    std::thread([] { platform::trim_heap(); }).detach();
++}
++
++extern "C" void ps_ios_save_on_leave(void) {
++    if (g_started.load()) ss::save_on_leave();
++}
++
++extern "C" int ps_ios_writes_pending(void) { return ss::writes_pending(); }
++
++extern "C" void ps_ios_set_resolution_scale(float scale) {
++    if (scale > 0) gfx::set_resolution_scale(scale);
++}
++
++// ---- jni:: seam (android/jni_bridge.h), routed to shell callbacks ----
++namespace jni {
++void rumble(const uint8_t* pattern, int bits) {
++    const PsIosCallbacks& cb = ps_ios::callbacks();
++    if (cb.rumble) cb.rumble(cb.user, pattern, bits > 0 && pattern ? bits : 0);
++}
++void open_manual(const std::string& link) {
++    const PsIosCallbacks& cb = ps_ios::callbacks();
++    if (cb.open_manual) cb.open_manual(cb.user, link.c_str());
++}
++void mic_listening(bool on) {
++    const PsIosCallbacks& cb = ps_ios::callbacks();
++    if (cb.mic_listening) cb.mic_listening(cb.user, on ? 1 : 0);
++}
++}  // namespace jni
+diff --git a/runtime/src/ios/ios_bridge.h b/runtime/src/ios/ios_bridge.h
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/runtime/src/ios/ios_bridge.h
+@@ -0,0 +1,100 @@
++// iOS bridge: the C interface between the SwiftUI shell and the Paint
++// Splash runtime (Phase 3 groundwork).
++//
++// Lifecycle model (design decision, docs/IOS_TARGET.md): the SwiftUI
++// shell owns the app lifecycle. SDL is used for the audio subsystem only
++// (runtime/src/audio_out_sdl.cpp calls SDL_InitSubSystem(SDL_INIT_AUDIO)
++// itself); there is no SDL window, SDL event loop, or SDL_main. The
++// shell hands the runtime a CAMetalLayer, layout rects, pad/touch state,
++// and lifecycle events through the ps_ios_* functions below, mirroring
++// the Android JNI surface (runtime/src/android/jni_main.cpp) so runtime
++// behaviour matches the Android build as closely as possible.
++//
++// Threading: ps_ios_start may be called once per process (later calls
++// are no-ops returning 1). set_surface/set_layout follow the Android
++// contract: they return once the renderer no longer uses the previous
++// surface. Callbacks may be invoked from any runtime thread; the shell
++// must hop to the main actor itself. Callback pointers/strings are only
++// valid for the duration of the call.
++#pragma once
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct PsIosCallbacks {
++    void* user;
++    // one log line (no trailing newline guaranteed)
++    void (*log)(void* user, const char* line);
++    // GamePad rumble pattern: `bits` 1/120 s steps, LSB first; bits==0 stops
++    void (*rumble)(void* user, const uint8_t* pattern, int bits);
++    // game opened its electronic manual at `link`; shell shows it and pauses
++    void (*open_manual)(void* user, const char* link);
++    // game started/stopped listening to the GamePad microphone
++    void (*mic_listening)(void* user, int on);
++    // unrecoverable runtime error message (shell should surface it; the
++    // runtime may still abort after this returns)
++    void (*fatal)(void* user, const char* message);
++} PsIosCallbacks;
++
++// Boot the runtime and start the game (once per process).
++//   game_dir: extracted game root (code/, content/, meta/)
++//   save_dir: host directory for save data
++//   cache_dir: host directory for shader/pipeline caches
++//   work_dir: writable working directory for debug output (captures/);
++//             may be NULL/empty to keep the process working directory
++// Returns 0 if started, 1 if already started, -1 on invalid arguments.
++// Boot itself runs on a runtime thread (as on Android); failures after
++// this returns are reported via the fatal callback / process abort.
++int ps_ios_start(const char* game_dir, const char* save_dir,
++                 const char* cache_dir, const char* work_dir,
++                 const PsIosCallbacks* callbacks);
++
++int ps_ios_started(void);
++
++// The CAMetalLayer the renderer presents into, with its size in pixels.
++// Pass layer=NULL when the surface is destroyed. The shell keeps owning
++// the layer; it must stay alive until the next set_surface call returns.
++void ps_ios_set_surface(void* ca_metal_layer, int width_px, int height_px);
++
++// Where the TV and GamePad images go, in surface pixels. A zero-sized TV
++// rect means "letterbox to the whole surface"; tv_w < 0 hides the TV
++// picture (GamePad-only layout). Mirrors gfx::set_layout (vk_window.h).
++void ps_ios_set_layout(float tv_x, float tv_y, float tv_w, float tv_h,
++                       float drc_x, float drc_y, float drc_w, float drc_h,
++                       int drc_visible, int off_tv);
++
++// Merged GamePad state from the shell (touch strip + controller).
++// buttons: VPAD bits (runtime/src/input.h); sticks -1..1, +y = up.
++void ps_ios_set_pad(uint32_t buttons, float lx, float ly, float rx, float ry);
++// Touch on the GamePad picture, 0..1 from top-left.
++void ps_ios_set_touch(int down, float x, float y);
++
++// Background/foreground: pause guest threads + GPU, save caches.
++void ps_ios_set_paused(int paused);
++// Memory warning: drop rebuildable renderer caches before jetsam does.
++void ps_ios_memory_warning(void);
++// App is leaving: take the last-session save state (blocks briefly).
++void ps_ios_save_on_leave(void);
++// Save-state writes taken but not yet on disk (quitting waits for them).
++int ps_ios_writes_pending(void);
++
++// Rendering resolution scale (1.0 = native); applied from the next frame.
++void ps_ios_set_resolution_scale(float scale);
++
++#ifdef __cplusplus
++}  // extern "C"
++
++// Internal C++ side of the bridge (runtime/src/ios/*.cpp only).
++struct ANativeWindow;
++namespace ps_ios {
++// Callbacks registered by ps_ios_start (zeroed until then).
++const PsIosCallbacks& callbacks();
++// The ANativeWindow shim for a CAMetalLayer (native_window_ios.cpp);
++// nullptr layer clears and returns nullptr.
++ANativeWindow* window_for_surface(void* ca_metal_layer, int width_px, int height_px);
++bool started();
++}  // namespace ps_ios
++#endif
+diff --git a/runtime/src/ios/load_game_code_static.cpp b/runtime/src/ios/load_game_code_static.cpp
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/runtime/src/ios/load_game_code_static.cpp
+@@ -0,0 +1,84 @@
++// iOS replacement for recomp/loader.cpp (recomp/loader.h).
++//
++// Desktop/Android recompile the game on the device and JITLink the
++// objects from a code cache. iOS forbids that (W^X, standard ESign
++// certificate, no debugger attach), so the finale build statically
++// links AOT-recompiled game objects plus a generated registration unit
++// that defines the strong g_recomp_* table symbols
++// (runtime/include/recomp_table.h), replacing the weak empty table in
++// static_recomp_table.cpp.
++//
++// load_game_code() therefore has nothing to load: it validates that a
++// real (strong) table was linked and fails with a clear message when
++// only the weak empty table is present (CI / shell-only builds), so
++// boot stops before dispatching into an empty function table.
++// boot_runtime() (main.cpp) additionally checks that the RPX entry
++// point matches g_recomp_entry_point.
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "../recomp/loader.h"
++#include "recomp_table.h"
++#include "../runtime.h"
++
++namespace recomp {
++
++bool load_game_code(const std::string& /*rpxPath*/, const std::string& /*dir*/,
++                    std::string& err) {
++    if (!g_recomp_funcs || g_recomp_func_count == 0 || g_recomp_entry_point == 0) {
++        err = "no statically linked game code (weak empty recomp table): "
++              "the finale registration unit is missing from this build";
++        return false;
++    }
++    for (unsigned i = 0; i < g_recomp_func_count; i++) {
++        const RecompEntry& e = g_recomp_funcs[i];
++        if (e.addr == 0 || !e.fn) {
++            err = "statically linked recomp table has a null entry";
++            return false;
++        }
++        // Duplicate guest addresses would make dispatch ambiguous. The
++        // table is expected sorted by address (generator contract, to
++        // verify against loader semantics); flag disorder instead of
++        // silently accepting a table dispatch may binary-search.
++        if (i > 0 && e.addr <= g_recomp_funcs[i - 1].addr) {
++            err = "statically linked recomp table is not strictly sorted by guest address";
++            return false;
++        }
++    }
++    for (unsigned i = 0; i < g_recomp_import_count; i++) {
++        const RecompImport& im = g_recomp_imports[i];
++        if (!im.lib || !im.name || (im.is_func && !im.fn)) {
++            err = "statically linked recomp import table has a null entry";
++            return false;
++        }
++    }
++    LOG("[boot] statically linked game code: %u functions, %u imports, entry %08X",
++        g_recomp_func_count, g_recomp_import_count, g_recomp_entry_point);
++    err.clear();
++    return true;
++}
++
++// ---- code-cache API: no on-device compilation on iOS ----
++// Implemented conservatively so any shared caller links and behaves as
++// "nothing to compile, nothing cached". If a caller starts depending on
++// real cache semantics here, that is a design change, not a stub fix.
++
++std::string machine_name() { return "arm64-apple-ios"; }
++std::string code_base_key(const std::string&) { return "ios-static"; }
++std::string code_part_key() { return "ios-static"; }
++std::string code_mark() { return "ios-static"; }
++std::string code_cache_key(const std::string&) { return "ios-static"; }
++bool code_cache_ready(const std::string&, const std::string&) {
++    // The game code is either statically linked or absent; there is no
++    // cache to fill, so never ask the shell to compile anything.
++    return true;
++}
++void begin_code_cache(const std::string&) {}
++bool finish_code_cache(const std::string&, const std::string&,
++                       const std::vector<std::string>&, std::string& err) {
++    err = "no code cache on iOS (statically linked game code)";
++    return false;
++}
++
++}  // namespace recomp
+diff --git a/runtime/src/ios/native_window_ios.cpp b/runtime/src/ios/native_window_ios.cpp
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/runtime/src/ios/native_window_ios.cpp
+@@ -0,0 +1,86 @@
++// iOS implementation of gfx::native_window (vk/native_window.h, the
++// non-Android branch), modelled on the macOS desktop implementation in
++// desktop/windows.cpp but with the SwiftUI shell owning the surface:
++// the "window" is a CAMetalLayer handed over via ps_ios_set_surface,
++// not an SDL window. SDL is audio-only on iOS (see ios_bridge.h).
++//
++// MoltenVK is statically linked (cmake/ios.cmake), so there is no
++// Vulkan dylib to dlopen: vulkan_library() returns "" and volk must
++// resolve entry points from the linked libMoltenVK.a. Verify the volk
++// loader path in vk_device.cpp honours that before first device boot.
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <ctime>
++
++#include "../vk/native_window.h"
++#include "ios_bridge.h"
++
++struct ANativeWindow {
++    std::atomic<void*> layer{nullptr};  // CAMetalLayer*, shell-owned
++    std::atomic<int> width{0}, height{0};
++    std::atomic<bool> covered{false};
++};
++
++int32_t ANativeWindow_getWidth(ANativeWindow* w) { return w ? w->width.load() : 0; }
++int32_t ANativeWindow_getHeight(ANativeWindow* w) { return w ? w->height.load() : 0; }
++
++namespace ps_ios {
++ANativeWindow* window_for_surface(void* ca_metal_layer, int width_px, int height_px) {
++    // One surface for the app's lifetime (single-screen layout); the
++    // shim itself is never freed, only its layer/size change.
++    static ANativeWindow window;
++    window.layer = ca_metal_layer;
++    window.width = width_px;
++    window.height = height_px;
++    window.covered = ca_metal_layer == nullptr;
++    return ca_metal_layer ? &window : nullptr;
++}
++}  // namespace ps_ios
++
++namespace gfx::native_window {
++
++bool mailbox_never_tears() { return false; }
++
++bool covered(ANativeWindow* window) { return !window || window->covered.load(); }
++
++int64_t slept() {
++    // Time the device spent asleep (monotonic minus uptime), as on macOS.
++    return (int64_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) -
++                     clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++}
++
++double display_rate() {
++    // iPhone 13 is a fixed 60 Hz panel. The shell should report the real
++    // rate if this ever runs on ProMotion hardware; env override matches
++    // the Android branch for testing.
++    static const double hz = getenv("PAINTSPLASH_DISPLAY_HZ")
++                                 ? atof(getenv("PAINTSPLASH_DISPLAY_HZ"))
++                                 : 60;
++    return hz > 0 ? hz : 60;
++}
++
++const char* vulkan_library() {
++    return "";  // statically linked MoltenVK; nothing to dlopen
++}
++
++std::vector<const char*> instance_extensions() {
++    return {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
++}
++
++VkResult create_surface(VkInstance instance, ANativeWindow* window, VkSurfaceKHR* surface) {
++    if (!window || !window->layer.load()) return VK_ERROR_INITIALIZATION_FAILED;
++    VkMetalSurfaceCreateInfoEXT info{VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT};
++    info.pLayer = window->layer.load();
++    return vkCreateMetalSurfaceEXT(instance, &info, nullptr, surface);
++}
++
++VkExtent2D extent(ANativeWindow* window, const VkSurfaceCapabilitiesKHR& caps) {
++    if (caps.currentExtent.width != UINT32_MAX) return caps.currentExtent;
++    const uint32_t w = window ? (uint32_t)std::max(window->width.load(), 0) : 0;
++    const uint32_t h = window ? (uint32_t)std::max(window->height.load(), 0) : 0;
++    return {std::clamp(w, caps.minImageExtent.width, caps.maxImageExtent.width),
++            std::clamp(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
++}
++
++}  // namespace gfx::native_window
 diff --git a/runtime/src/recomp/target.h b/runtime/src/recomp/target.h
 index d185fe83..81206373 100644
 --- a/runtime/src/recomp/target.h
