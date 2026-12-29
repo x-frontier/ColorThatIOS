@@ -5,6 +5,7 @@ struct ContentView: View {
     @EnvironmentObject private var session: GameSession
     @StateObject private var controller = ControllerManager()
     @State private var showingImporter = false
+    @State private var importerIsFolder = false
     @State private var gamePadMode: GamePadLayout.Mode = .strip
     @State private var lastTouch: GamePadTouch?
 
@@ -24,7 +25,13 @@ struct ContentView: View {
         }
         .fileImporter(
             isPresented: $showingImporter,
-            allowedContentTypes: [.folder, .data],
+            // Separate folder vs file pickers: mixing .folder with file
+            // types makes iOS grey out .wua files (reported on device
+            // 2026-12-29). .item fallback lets any file be picked;
+            // GameDump validation rejects non-.wua selections.
+            allowedContentTypes: importerIsFolder
+                ? [.folder]
+                : [UTType(filenameExtension: "wua") ?? .data, .data, .item],
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
@@ -89,7 +96,14 @@ struct ContentView: View {
             InputPlaceholderView(controller: controller)
 
             HStack(spacing: 12) {
-                Button("Import your game dump") {
+                Button("Import .wua") {
+                    importerIsFolder = false
+                    showingImporter = true
+                }
+                .buttonStyle(.bordered)
+
+                Button("Import folder") {
+                    importerIsFolder = true
                     showingImporter = true
                 }
                 .buttonStyle(.bordered)
