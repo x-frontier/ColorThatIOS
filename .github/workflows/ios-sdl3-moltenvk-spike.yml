@@ -1,0 +1,46 @@
+name: iOS SDL3+MoltenVK spike
+
+# Phase 2 spike: SDL3 3.4.22 + MoltenVK 1.4.2 (iOS) + volk/headers
+# 1.4.370.0 static-link smoke test for arm64-apple-ios.
+# Compile+link only (CI has no iOS device). NO game code, no dump, no IPA.
+
+on:
+  push:
+    paths:
+      - "spikes/sdl3-moltenvk/**"
+      - "cmake/ios.toolchain.cmake"
+      - ".github/workflows/ios-sdl3-moltenvk-spike.yml"
+  workflow_dispatch:
+
+jobs:
+  build-spike:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode and CMake versions
+        run: |
+          xcodebuild -version
+          cmake --version
+          ninja --version || brew install ninja
+
+      - name: Configure spike for arm64-apple-ios
+        run: |
+          cmake -S spikes/sdl3-moltenvk -B build/spike -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/ios.toolchain.cmake"
+
+      - name: Build spike (static link SDL3 + MoltenVK)
+        run: cmake --build build/spike -v
+
+      - name: Verify arm64 iOS binary
+        run: |
+          BIN="$(find build/spike -name sdl3_moltenvk_spike -type f | head -1)"
+          echo "Built: $BIN"
+          file "$BIN"
+          xcrun lipo -info "$BIN"
+          xcrun lipo -info "$BIN" | grep -q arm64
+          # MoltenVK must be statically linked, not a dylib dependency:
+          xcrun otool -L "$BIN" | tee /tmp/otool.txt
+          ! grep -qi moltenvk /tmp/otool.txt
