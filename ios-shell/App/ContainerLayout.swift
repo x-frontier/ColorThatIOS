@@ -52,11 +52,21 @@ enum ContainerLayout {
     }
 
     /// True when Game/ holds an extracted dump (code/main.rpx), which is
-    /// what ps_ios_start's game_dir expects. A staged game.wua alone is
-    /// not launchable until .wua extraction is wired.
+    /// what ps_ios_start's game_dir expects.
     static var hasExtractedGame: Bool {
         let rpx = gameDirectory.appendingPathComponent("code/main.rpx")
         return FileManager.default.fileExists(atPath: rpx.path)
+    }
+
+    /// Staged .wua archive inside Game/, if one was imported.
+    static var stagedWuaURL: URL {
+        gameDirectory.appendingPathComponent("game.wua")
+    }
+
+    /// True when a .wua is staged but not yet extracted; launch then
+    /// extracts it in place first (ps_ios_extract_wua).
+    static var hasStagedWua: Bool {
+        FileManager.default.fileExists(atPath: stagedWuaURL.path)
     }
 
     /// Drops rebuildable caches (memory-pressure response; see GameSession).

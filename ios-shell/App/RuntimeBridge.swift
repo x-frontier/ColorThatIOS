@@ -14,7 +14,8 @@ import Foundation
 ///
 /// Finale link requirement (not yet wired): because nothing references
 /// ps_ios_* strongly, the finale link must force-keep them
-/// (e.g. `-u _ps_ios_start` plus the rest, or an exported-symbols list),
+/// (e.g. `-u _ps_ios_start -u _ps_ios_extract_wua` plus the rest, or an
+/// exported-symbols list),
 /// otherwise dead-stripping can drop the bridge and isAvailable stays
 /// false in a build that should have the runtime.
 ///
@@ -22,6 +23,12 @@ import Foundation
 /// thread and are hopped to the main queue here before invoking the
 /// handlers GameSession registers. Callback strings/patterns are copied
 /// before the hop; the C pointers are only valid during the call.
+/// Handler box for ps_ios_extract_wua progress (C callback user ptr).
+private final class ExtractProgressBox {
+    let handler: (Double) -> Void
+    init(_ handler: @escaping (Double) -> Void) { self.handler = handler }
+}
+
 final class RuntimeBridge {
     static let shared = RuntimeBridge()
 
@@ -52,6 +59,12 @@ final class RuntimeBridge {
     private typealias VoidFn = @convention(c) () -> Void
     private typealias WritesPendingFn = @convention(c) () -> Int32
     private typealias SetResolutionScaleFn = @convention(c) (Float) -> Void
+    /// Mirror of `PsIosProgressFn`: done/total archive bytes scanned;
+    /// return nonzero to continue extraction.
+    typealias ProgressFn = @convention(c) (UnsafeMutableRawPointer?, UInt64, UInt64) -> Int32
+    private typealias ExtractWuaFn = @convention(c) (
+        UnsafePointer<CChar>?, UnsafePointer<CChar>?, ProgressFn?,
+        UnsafeMutableRawPointer?, UnsafeMutablePointer<CChar>?, Int32) -> Int32
 
     /// RTLD_DEFAULT on Darwin is (void *)-2: search the main program and
     /// everything already loaded into it (the statically linked runtime
@@ -75,9 +88,15 @@ final class RuntimeBridge {
     private let writesPendingFn = RuntimeBridge.resolve("ps_ios_writes_pending", as: WritesPendingFn.self)
     private let setResolutionScaleFn = RuntimeBridge.resolve(
         "ps_ios_set_resolution_scale", as: SetResolutionScaleFn.self)
+    private let extractWuaFn = RuntimeBridge.resolve(
+        "ps_ios_extract_wua", as: ExtractWuaFn.self)
 
     /// True when the runtime archive is linked into this build.
     var isAvailable: Bool { startFn != nil }
+
+    /// True when this build can extract a staged .wua on-device
+    /// (ps_ios_extract_wua linked; false in shell-only builds).
+    var canExtractWua: Bool { extractWuaFn != nil }
 
     /// True once ps_ios_start has booted the runtime (once per process).
     var isStarted: Bool { startedFn?() == 1 }
@@ -138,6 +157,50 @@ final class RuntimeBridge {
                 }
             }
         }
+    }
+
+    /// Extracts a staged .wua into `gameDir` (code/content/meta tree)
+    /// via ps_ios_extract_wua. Blocking and slow (GBs, SHA-256 verify):
+    /// call off the main thread. `progress` receives 0...1 on the
+    /// calling thread. Returns nil on success, else an error message
+    /// (including "runtime not linked" in shell-only builds, where the
+    /// symbol is absent and this never touches the filesystem).
+    /// An interrupted extraction resumes from the bridge checkpoint.
+    func extractWua(
+        wua: URL, gameDir: URL, progress: @escaping (Double) -> Void
+    ) -> String? {
+        guard let extractWuaFn else {
+            return "Runtime not linked in this shell-only build; "
+                + ".wua extraction needs the finale build."
+        }
+        // C callbacks cannot capture; hand the handler over via `user`.
+        let box = ExtractProgressBox(progress)
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let result = wua.path.withCString { wuaPath in
+            gameDir.path.withCString { gamePath in
+                errBuf.withUnsafeMutableBufferPointer { err in
+                    extractWuaFn(
+                        wuaPath, gamePath,
+                        { user, done, total in
+                            if let user, total > 0 {
+                                Unmanaged<ExtractProgressBox>.fromOpaque(user)
+                                    .takeUnretainedValue()
+                                    .handler(Double(done) / Double(total))
+                            }
+                            return 1
+                        },
+                        Unmanaged.passUnretained(box).toOpaque(),
+                        err.baseAddress, Int32(err.count))
+                }
+            }
+        }
+        if result == 0 { return nil }
+        let message = errBuf.withUnsafeBufferPointer {
+            $0.baseAddress.map { String(cString: $0) } ?? ""
+        }
+        return message.isEmpty
+            ? ".wua extraction failed (code \(result))."
+            : message
     }
 
     /// Hands the renderer its CAMetalLayer (nil clears the surface).

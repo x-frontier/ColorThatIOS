@@ -98,11 +98,38 @@ path from a real dump listing; do not assume). Actions builds the
 binary; it runs locally. Also verify title ID / EUR v0 identity before
 recompilation (release map + hash check, as the shell staging does).
 
-### 3. Registration-unit generator
+In-app extraction is separate and now wired (2026-12-29): the shell
+stages `Game/game.wua`; on launch with no extracted tree it calls
+`ps_ios_extract_wua` (bridge, `disc::Archive::extract` with checkpoint
+resume + SHA-256 verify + free-space pre-check), which produces
+`Game/code/main.rpx` + `content/` + `meta/` for `ps_ios_start`.
+Shell-only builds resolve the symbol via dlsym and report unavailable.
+The `.wua` is kept after extraction (disk cost: archive + tree).
+This does not replace the host extractor above: the finale still needs
+`main.rpx` on the PC for recompilation.
 
-`recomp_llvm` emits only `m_<hash>.o` objects. Static linking needs a
-generated unit defining the strong symbols that
-`runtime/src/ios/static_recomp_table.cpp` currently provides weakly:
+### 3. Registration-unit generator — implemented in patch (2026-12-29)
+
+`recomp_llvm` now accepts `--emit-table=PATH` (anywhere in argv;
+positional arguments unchanged). After a successful compile it reloads
+the RPX with the same `Program` analysis, `gameid::select` release
+check, USA-address function naming (`f_%08X` / `f_E%08X`, emit.cpp
+`sym()`) and import naming (`imp_<lib>_<name>`, emit.cpp
+`import_symbol()`) as `loader.cpp`, and writes a C++ registration unit
+defining the strong symbols that
+`runtime/src/ios/static_recomp_table.cpp` currently provides weakly.
+Table semantics mirror `loader.cpp` `load_game_code()`: functions in
+`prog.entries` order (sorted; generator refuses unsorted entries),
+imports in slot order with `addr = slot` for functions / `dataAddr`
+for data. Unimplemented function imports get a **weak stub** in the
+generated unit calling `hle_unimplemented(c, lib, name)` (loader.cpp's
+stub pool), so a strong HLE definition in the runtime wins and a
+missing one links and logs instead of failing the finale link.
+Generated tables/globals are `__attribute__((used))`; compile the unit
+with `-I runtime/include`. Not yet proven: CI compile of the tool and
+a finale link against real objects (no dump in CI, ever).
+
+Original design notes:
 
 ```c
 const RecompEntry* g_recomp_funcs;        // {uint32_t addr; PpcFunc fn}

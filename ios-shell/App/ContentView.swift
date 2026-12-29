@@ -122,12 +122,14 @@ struct ContentView: View {
                     showingImporter = true
                 }
                 .buttonStyle(.bordered)
+                .disabled(isBusy)
 
                 Button("Import folder") {
                     importerIsFolder = true
                     showingImporter = true
                 }
                 .buttonStyle(.bordered)
+                .disabled(isBusy)
 
                 Button(session.state == .running ? "Pause" : "Launch") {
                     if session.state == .running {
@@ -137,7 +139,7 @@ struct ContentView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(session.state == .noDumpImported)
+                .disabled(session.state == .noDumpImported || isBusy)
             }
 
             Picker("GamePad layout", selection: $gamePadMode) {
@@ -158,6 +160,13 @@ struct ContentView: View {
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
+    private var isBusy: Bool {
+        switch session.state {
+        case .importing, .extracting: return true
+        default: return false
+        }
+    }
+
     private var statusText: String {
         switch session.state {
         case .noDumpImported:
@@ -165,6 +174,9 @@ struct ContentView: View {
                 + "(code/content/meta) or .wua — Europe v0 expected."
         case .importing(let progress):
             return "Importing… \(Int(progress * 100))%"
+        case .extracting(let progress):
+            return "Extracting .wua… \(Int(progress * 100))% "
+                + "(one-time; resumes if interrupted)"
         case .readyToLaunch:
             return "Dump staged: \(session.dumpInfo?.summary ?? "in container"). "
                 + (RuntimeBridge.shared.isAvailable

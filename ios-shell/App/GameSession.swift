@@ -19,6 +19,7 @@ final class GameSession: ObservableObject {
     enum State: Equatable {
         case noDumpImported
         case importing(progress: Double)
+        case extracting(progress: Double)
         case readyToLaunch
         case running
         case paused
@@ -184,12 +185,68 @@ final class GameSession: ObservableObject {
             return
         }
         guard ContainerLayout.hasExtractedGame else {
-            state = .failed(
-                message: "Only a staged .wua was found. The runtime needs an "
-                    + "extracted dump (code/content/meta); .wua extraction "
-                    + "is not wired yet.")
+            // Staged .wua but no extracted tree: extract in place
+            // (resumable, SHA-256 verified by disc::Archive), then launch.
+            if ContainerLayout.hasStagedWua {
+                extractStagedWuaThenLaunch()
+            } else {
+                state = .failed(
+                    message: "No extracted dump (code/content/meta) and no "
+                        + "staged .wua found. Import your dump first.")
+            }
             return
         }
+        startRuntime()
+    }
+
+    /// Extracts Game/game.wua into Game/ off the main actor with
+    /// progress, verifies code/main.rpx, then boots the runtime.
+    /// Shell-only builds have no ps_ios_extract_wua (dlsym guard in
+    /// RuntimeBridge) and report that instead of pretending.
+    private func extractStagedWuaThenLaunch() {
+        let bridge = RuntimeBridge.shared
+        guard bridge.canExtractWua else {
+            state = .failed(
+                message: "Only a staged .wua was found and this shell-only "
+                    + "build cannot extract it. The finale build extracts "
+                    + "on-device, or import an extracted folder dump.")
+            return
+        }
+        try? ContainerLayout.ensureDirectories()
+        state = .extracting(progress: 0)
+        Task {
+            let error = await Self.extractStagedWua { [weak self] fraction in
+                Task { @MainActor in
+                    guard let self, case .extracting = self.state else { return }
+                    self.state = .extracting(progress: fraction)
+                }
+            }
+            if let error {
+                state = .failed(message: error)
+            } else if ContainerLayout.hasExtractedGame {
+                startRuntime()
+            } else {
+                state = .failed(
+                    message: "Extraction finished but code/main.rpx is missing.")
+            }
+        }
+    }
+
+    /// Blocking bridge extraction on a utility queue; returns nil on
+    /// success or the bridge error message.
+    private nonisolated static func extractStagedWua(
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async -> String? {
+        await Task.detached(priority: .utility) {
+            RuntimeBridge.shared.extractWua(
+                wua: ContainerLayout.stagedWuaURL,
+                gameDir: ContainerLayout.gameDirectory,
+                progress: onProgress)
+        }.value
+    }
+
+    private func startRuntime() {
+        let bridge = RuntimeBridge.shared
         try? ContainerLayout.ensureDirectories()
         switch bridge.start(
             gameDir: ContainerLayout.gameDirectory,

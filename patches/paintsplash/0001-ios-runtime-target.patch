@@ -852,23 +852,27 @@ new file mode 100644
 index 00000000..00000000
 --- /dev/null
 +++ b/runtime/src/ios/ios_bridge.cpp
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,208 @@
 +// iOS bridge implementation: see ios_bridge.h for the lifecycle model.
 +// Mirrors the Android JNI entry points (android/jni_main.cpp) minus JNI:
 +// start-once boot thread, surface/layout forwarding, pause/save hooks,
 +// and the jni:: callbacks routed to the shell.
 +#include "ios_bridge.h"
 +
++#include <fcntl.h>
 +#include <sys/stat.h>
++#include <sys/statvfs.h>
 +#include <unistd.h>
 +
 +#include <atomic>
++#include <cstdio>
 +#include <cstring>
 +#include <mutex>
 +#include <string>
 +#include <thread>
 +
 +#include "../android/jni_bridge.h"
++#include "../disc/wua.h"
 +#include "../gx2/gx2.h"
 +#include "../input.h"
 +#include "../platform.h"
@@ -931,6 +935,69 @@ index 00000000..00000000
 +}
 +
 +extern "C" int ps_ios_started(void) { return g_started.load() ? 1 : 0; }
++
++namespace {
++std::atomic<bool> g_extracting{false};
++
++int extract_fail(char* err_buf, int err_buf_size, const std::string& message) {
++    if (err_buf && err_buf_size > 0)
++        snprintf(err_buf, (size_t)err_buf_size, "%s", message.c_str());
++    return -2;
++}
++}  // namespace
++
++extern "C" int ps_ios_extract_wua(const char* wua_path, const char* game_dir,
++                                  PsIosProgressFn progress, void* user,
++                                  char* err_buf, int err_buf_size) {
++    if (empty(wua_path) || empty(game_dir)) return -1;
++    if (g_extracting.exchange(true))
++        return extract_fail(err_buf, err_buf_size, "extraction already in progress");
++    struct Guard {
++        ~Guard() { g_extracting.store(false); }
++    } guard;
++
++    const std::string dir = game_dir;
++    mkdir(dir.c_str(), 0755);
++    const int fd = open(wua_path, O_RDONLY);
++    if (fd < 0)
++        return extract_fail(err_buf, err_buf_size,
++                            std::string("cannot open ") + wua_path);
++    disc::Archive archive;
++    std::string err;
++    // Archive does not own the fd (no destructor closes it); we do.
++    if (!archive.open(fd, err)) {
++        close(fd);
++        return extract_fail(err_buf, err_buf_size, err);
++    }
++    const std::string checkpoint = dir + "/.wua-extract.checkpoint";
++    // Free-space pre-check, skipped when resuming (the .part files
++    // already occupy most of the space Archive::space() reports).
++    if (access(checkpoint.c_str(), F_OK) != 0) {
++        struct statvfs vfs {};
++        if (statvfs(dir.c_str(), &vfs) == 0) {
++            const uint64_t free_bytes = (uint64_t)vfs.f_bavail * vfs.f_frsize;
++            if (free_bytes < archive.space())
++                return close(fd), extract_fail(
++                    err_buf, err_buf_size,
++                    "not enough free space to extract the .wua (need about " +
++                        std::to_string(archive.space() >> 20) + " MB more)");
++        }
++    }
++    const bool ok = archive.extract(
++        dir,
++        [progress, user](uint64_t done, uint64_t total) {
++            return !progress || progress(user, done, total) != 0;
++        },
++        err, checkpoint);
++    close(fd);
++    if (!ok) return extract_fail(err_buf, err_buf_size, err);
++    unlink(checkpoint.c_str());
++    struct stat st {};
++    if (stat((dir + "/code/main.rpx").c_str(), &st) != 0)
++        return extract_fail(err_buf, err_buf_size,
++                            "extraction finished but code/main.rpx is missing");
++    return 0;
++}
 +
 +extern "C" void ps_ios_set_surface(void* ca_metal_layer, int width_px, int height_px) {
 +    gfx::set_window(ps_ios::window_for_surface(ca_metal_layer, width_px, height_px));
@@ -999,7 +1066,7 @@ new file mode 100644
 index 00000000..00000000
 --- /dev/null
 +++ b/runtime/src/ios/ios_bridge.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,120 @@
 +// iOS bridge: the C interface between the SwiftUI shell and the Paint
 +// Splash runtime (Phase 3 groundwork).
 +//
@@ -1055,6 +1122,26 @@ index 00000000..00000000
 +                 const PsIosCallbacks* callbacks);
 +
 +int ps_ios_started(void);
++
++// Progress callback for ps_ios_extract_wua: done/total bytes of the
++// archive scanned (disc::Archive::extract semantics). Return nonzero to
++// continue, 0 to cancel (extraction then fails with "cancelled" and the
++// checkpoint is kept for resume). May be called on the calling thread
++// only; ps_ios_extract_wua blocks until extraction finishes.
++typedef int (*PsIosProgressFn)(void* user, uint64_t done, uint64_t total);
++
++// Extract a staged .wua into game_dir, producing the extracted tree
++// (code/, content/, meta/) ps_ios_start expects. Uses upstream
++// disc::Archive: title directory is stripped, files land as
++// game_dir/code/main.rpx etc., SHA-256 of the archive is verified, and
++// a checkpoint file in game_dir lets an interrupted extraction resume.
++// The .wua file itself is left in place. Blocking; call off the main
++// thread. Returns 0 on success (code/main.rpx verified present),
++// -1 on invalid arguments, -2 on failure with a message in err_buf
++// (when non-NULL). Only one extraction may run at a time.
++int ps_ios_extract_wua(const char* wua_path, const char* game_dir,
++                       PsIosProgressFn progress, void* user,
++                       char* err_buf, int err_buf_size);
 +
 +// The CAMetalLayer the renderer presents into, with its size in pixels.
 +// Pass layer=NULL when the surface is destroyed. The shell keeps owning
@@ -1611,27 +1698,209 @@ index 49cdfaf3..00000000 100644
 +    } else if (!indices.n) {
          vkCmdDraw(cmd, count, instances, baseVertex, 0);
      } else {
-diff --git a/runtime/tools/recomp_llvm.cpp b/runtime/tools/recomp_llvm.cpp
+diff --git a/runtime/tools/recomp_llvm.cpp
 index 00000000..00000000 100644
 --- a/runtime/tools/recomp_llvm.cpp
 +++ b/runtime/tools/recomp_llvm.cpp
-@@ -18,7 +18,7 @@ static std::string slurp(const std::string& p) {
+@@ -1,18 +1,128 @@
+ #include <dirent.h>
  
- int main(int argc, char** argv) {
-     if (argc < 5) {
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdint>
++#include <map>
++#include <set>
++#include <utility>
+ #include <cstdlib>
+ #include <fstream>
+ #include <sstream>
+ #include <string>
+ #include <vector>
+ 
+ #include "recomp/compile.h"
++// ColorThatIOS finale: --emit-table (below) reuses the same Program
++// analysis, release mapping and import naming as loader.cpp/emit.cpp,
++// so the statically linked registration unit matches JITLink semantics.
++#include "gameid.h"
++#include "recomp/emit.h"
++#include "recomp/program.h"
++#include "release.h"
+ 
+ static std::string slurp(const std::string& p) {
+     std::ifstream f(p, std::ios::binary);
+     std::stringstream s;
+     s << f.rdbuf();
+     return s.str();
+ }
++// ---- ColorThatIOS: registration-unit generator (--emit-table=PATH) ----
++// Writes a C++ unit defining the strong g_recomp_* symbols of
++// runtime/include/recomp_table.h for the statically linked finale,
++// replacing loader.cpp's JITLink lookup and the weak empty table in
++// runtime/src/ios/static_recomp_table.cpp. Semantics mirror loader.cpp
++// load_game_code(): functions are prog.entries (sorted, program.h),
++// named f_%08X by USA address or f_E%08X when unmapped (emit.cpp sym(),
++// loader.cpp lookup); imports are prog.imports in slot order with
++// addr = slot for functions / dataAddr for data, is_func, and fn
++// resolved from imp_<lib>_<name> (emit.cpp import_symbol()).
++// Unimplemented function imports get a weak stub here calling
++// hle_unimplemented (loader.cpp's stub pool), so a strong HLE
++// definition in the runtime wins at link time and a missing one still
++// links and logs instead of failing the finale link or calling null.
++// The generated file contains game addresses/import names: it is
++// generated and kept on the builder's machine, never committed.
++// Compile it with -I runtime/include (for recomp_table.h/ppc.h).
++static std::string c_escape(const std::string& s) {
++    std::string o;
++    for (char ch : s) {
++        if (ch == '"' || ch == '\\') o += '\\';
++        o += ch;
++    }
++    return o;
++}
++
++static std::string func_symbol(uint32_t a) {
++    uint32_t u = release::usa_code(a);
++    char b[16];
++    snprintf(b, sizeof b, u ? "f_%08X" : "f_E%08X", u ? u : a);
++    return b;
++}
++
++static bool emit_table(const std::string& rpxPath, const std::string& outPath, std::string& err) {
++    recomp::Program prog;
++    if (!prog.load(rpxPath, err)) return false;
++    if (!gameid::select(prog.sha256, prog.entry)) {
++        err = rpxPath + " is not a supported game version";
++        return false;
++    }
++    for (size_t i = 1; i < prog.entries.size(); i++)
++        if (prog.entries[i] <= prog.entries[i - 1]) {
++            err = "function entries are not strictly sorted; refusing to emit table";
++            return false;
++        }
++    std::ofstream out(outPath);
++    if (!out) {
++        err = "cannot write " + outPath;
++        return false;
++    }
++    out << "// Generated by recomp_llvm --emit-table from the builder's own dump.\n"
++           "// Contains game addresses/import names: keep locally, never distribute.\n"
++           "#include \"recomp_table.h\"\n\n"
++           "extern \"C\" {\n"
++           "void hle_unimplemented(Cpu* c, const char* lib, const char* name);\n";
++    std::set<std::string> declared;
++    for (uint32_t a : prog.entries) {
++        std::string sym = func_symbol(a);
++        if (declared.insert(sym).second) out << "void " << sym << "(Cpu*);\n";
++    }
++    std::map<std::string, std::pair<std::string, std::string>> stubs;
++    for (auto& [slot, im] : prog.imports)
++        if (im.function) stubs[recomp::import_symbol(im)] = {im.lib, im.name};
++    for (auto& [sym, libName] : stubs)
++        out << "__attribute__((weak)) void " << sym << "(Cpu* c) { hle_unimplemented(c, \""
++            << c_escape(libName.first) << "\", \"" << c_escape(libName.second) << "\"); }\n";
++    out << "}  // extern \"C\"\n\n"
++           "static const RecompEntry kRecompFuncs[] __attribute__((used)) = {\n";
++    char line[96];
++    for (uint32_t a : prog.entries) {
++        snprintf(line, sizeof line, "    {0x%08Xu, &%s},\n", a, func_symbol(a).c_str());
++        out << line;
++    }
++    out << "};\n"
++           "static const RecompImport kRecompImports[] __attribute__((used)) = {\n";
++    for (auto& [slot, im] : prog.imports) {
++        snprintf(line, sizeof line, "    {0x%08Xu, 0x%08Xu, \"", slot, im.function ? slot : im.dataAddr);
++        out << line << c_escape(im.lib) << "\", \"" << c_escape(im.name) << "\", " << (im.function ? 1 : 0)
++            << ", " << (im.function ? "&" + recomp::import_symbol(im) : "nullptr") << "},\n";
++    }
++    snprintf(line, sizeof line, "    uint32_t g_recomp_entry_point __attribute__((used)) = 0x%08Xu;\n", prog.entry);
++    out << "};\n\n"
++           "extern \"C\" {\n"
++           "const RecompEntry* g_recomp_funcs __attribute__((used)) = kRecompFuncs;\n"
++           "unsigned g_recomp_func_count __attribute__((used)) =\n"
++           "    (unsigned)(sizeof(kRecompFuncs) / sizeof(kRecompFuncs[0]));\n"
++           "const RecompImport* g_recomp_imports __attribute__((used)) = kRecompImports;\n"
++           "unsigned g_recomp_import_count __attribute__((used)) =\n"
++           "    (unsigned)(sizeof(kRecompImports) / sizeof(kRecompImports[0]));\n"
++        << line << "}  // extern \"C\"\n";
++    out.flush();
++    if (!out) {
++        err = "cannot write " + outPath;
++        return false;
++    }
++    printf("emit-table: %zu functions, %zu imports, entry %08X -> %s\n", prog.entries.size(),
++           prog.imports.size(), prog.entry, outPath.c_str());
++    return true;
++}
+@@ -19,34 +129,50 @@
+-
+-int main(int argc, char** argv) {
+-    if (argc < 5) {
 -        fprintf(stderr, "usage: %s RPX OPS_BC HOOKS_DIR OUTDIR [work-per-module] [jobs]\n", argv[0]);
-+        fprintf(stderr, "usage: %s RPX OPS_BC HOOKS_DIR OUTDIR [work-per-module] [jobs] [opt-level]\n", argv[0]);
-         return 2;
+-        return 2;
+-    }
+-    recomp::CompileOptions opt;
+-    opt.rpxPath = argv[1];
+-    opt.opsBitcode = slurp(argv[2]);
+-    std::string hooksDir = argv[3];
++
++int main(int argc, char** argv) {
++    // ColorThatIOS finale: --emit-table=PATH may appear anywhere; the
++    // remaining arguments keep their original positional meaning.
++    std::vector<std::string> args(argv + 1, argv + argc);
++    std::string emitTablePath;
++    for (size_t i = 0; i < args.size();) {
++        if (args[i].rfind("--emit-table=", 0) == 0) {
++            emitTablePath = args[i].substr(13);
++            args.erase(args.begin() + (long)i);
++        } else i++;
++    }
++    if (args.size() < 4) {
++        fprintf(stderr, "usage: %s RPX OPS_BC HOOKS_DIR OUTDIR [work-per-module] [jobs] [opt-level] [--emit-table=PATH]\n", argv[0]);
++        return 2;
++    }
++    recomp::CompileOptions opt;
++    opt.rpxPath = args[0];
++    opt.opsBitcode = slurp(args[1]);
++    std::string hooksDir = args[2];
+     std::vector<std::string> hookFiles;
+     if (DIR* d = opendir(hooksDir.c_str())) {
+         while (dirent* e = readdir(d)) {
+             std::string n = e->d_name;
+             if ((n == "hooks.txt" || n.rfind("hooks_", 0) == 0) && n.size() > 4 && n.compare(n.size() - 4, 4, ".txt") == 0)
+                 hookFiles.push_back(n);
+         }
+         closedir(d);
      }
-     recomp::CompileOptions opt;
-@@ -40,6 +40,10 @@ int main(int argc, char** argv) {
-     opt.cpu = "generic";
-     if (argc > 5) opt.moduleSize = strtoul(argv[5], nullptr, 10);
-     if (argc > 6) opt.jobs = (unsigned)strtoul(argv[6], nullptr, 10);
+     std::sort(hookFiles.begin(), hookFiles.end());
+     for (const std::string& f : hookFiles)
+         opt.hooksText += slurp(hooksDir + "/" + f) + "\n# builds-reset\n";
+-    opt.outDir = argv[4];
+-    opt.cpu = "generic";
+-    if (argc > 5) opt.moduleSize = strtoul(argv[5], nullptr, 10);
+-    if (argc > 6) opt.jobs = (unsigned)strtoul(argv[6], nullptr, 10);
+-    recomp::CompileResult res;
+-    std::string err;
+-    bool ok = recomp::compile_game(opt, res, err);
++    opt.outDir = args[3];
++    opt.cpu = "generic";
++    if (args.size() > 4) opt.moduleSize = strtoul(args[4].c_str(), nullptr, 10);
++    if (args.size() > 5) opt.jobs = (unsigned)strtoul(args[5].c_str(), nullptr, 10);
 +    // ColorThatIOS finale on a 1 GB PC: -O2 trades some runtime speed for
 +    // much lower compile memory than the O3 default (compile.h).
-+    if (argc > 7) opt.optLevel = atoi(argv[7]);
++    if (args.size() > 6) opt.optLevel = atoi(args[6].c_str());
 +    if (opt.optLevel < 0 || opt.optLevel > 3) { fprintf(stderr, "opt-level must be 0-3\n"); return 2; }
-     recomp::CompileResult res;
-     std::string err;
-     bool ok = recomp::compile_game(opt, res, err);
++    recomp::CompileResult res;
++    std::string err;
++    bool ok = recomp::compile_game(opt, res, err);
+-    printf("%zu functions, %zu modules, %zu instructions (%zu unhandled) in %.1f s with %u jobs; registers in locals: %zu functions, %zu kept in the "
+-           "struct%s%s\n", res.functions, res.modules, res.instructions, res.unhandled, res.seconds, res.jobs, res.localized, res.localFallback,
+-           ok ? "" : ": ", ok ? "" : err.c_str());
+-    return ok ? 0 : 1;
+-}
++    printf("%zu functions, %zu modules, %zu instructions (%zu unhandled) in %.1f s with %u jobs; registers in locals: %zu functions, %zu kept in the "
++           "struct%s%s\n", res.functions, res.modules, res.instructions, res.unhandled, res.seconds, res.jobs, res.localized, res.localFallback,
++           ok ? "" : ": ", ok ? "" : err.c_str());
++    if (ok && !emitTablePath.empty()) ok = emit_table(opt.rpxPath, emitTablePath, err);
++    if (!ok && !err.empty()) fprintf(stderr, "%s\n", err.c_str());
++    return ok ? 0 : 1;
++}
