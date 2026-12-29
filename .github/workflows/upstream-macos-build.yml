@@ -1,0 +1,91 @@
+name: Upstream Paint Splash macOS build (no game code)
+
+# Builds upstream Paint Splash's macOS target on a GitHub-hosted runner.
+#
+# Why: Tiago has no Mac. This proves the upstream runtime + SDL3 +
+# MoltenVK + embedded LLVM recompiler compile on Apple silicon, and is
+# the template for the future iOS-target CI job (docs/IOS_TARGET.md).
+# Upstream's own macos.yml already builds this target on GitHub-hosted
+# runners (macos-26, 180-minute timeout, cached LLVM), so feasibility
+# is demonstrated upstream; this is a leaner, build-only version.
+#
+# Contains NO game code: no dump is checked out, uploaded, or needed.
+# Never add steps that fetch a dump or generated game code — that work
+# happens only on a Mac Tiago controls (docs/BUILD_WITHOUT_MAC.md).
+#
+# Cost note: free/unlimited on public repos with standard runners;
+# private repos spend macOS minutes at $0.062/min from the monthly pool.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/upstream-macos-build.yml"
+
+permissions:
+  contents: read
+
+env:
+  # Pinned upstream commit audited in docs/AUDIT.md (2026-12-28).
+  # Bump deliberately, after re-reading upstream build changes.
+  UPSTREAM_REPO: SomeComputerGuy/paintsplash
+  UPSTREAM_REF: 34b382eccb42755fbb7ba4f18edaa18c7f03ecf0
+  MACOSX_DEPLOYMENT_TARGET: "13.3"
+
+jobs:
+  upstream-macos:
+    name: upstream paintsplash (macos arm64)
+    runs-on: macos-latest
+    # Upstream allows 180; first run builds LLVM 23.1.8 from source.
+    # Later runs restore it from cache and finish far sooner.
+    timeout-minutes: 180
+    steps:
+      - name: Check out this repo (workflow/docs only)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out upstream Paint Splash at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: upstream
+          persist-credentials: false
+
+      - name: Install build tools (clang 23 for instruction bitcode, glslc, ninja)
+        run: |
+          brew install llvm@23 shaderc ninja
+          echo "GLSLC=$(brew --prefix shaderc)/bin/glslc" >> "$GITHUB_ENV"
+          clang --version
+          cmake --version
+          "$(brew --prefix shaderc)/bin/glslc" --version
+
+      - name: Restore cached LLVM build
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: upstream/build/llvm-macos/install
+          key: paintsplash-llvm-macos-${{ env.UPSTREAM_REF }}-${{ hashFiles('upstream/tools/linux/build-llvm.sh') }}
+
+      - name: Build LLVM 23.1.8 (only on cache miss)
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        working-directory: upstream
+        run: LLVM_BUILD_DIR="$PWD/build/llvm-macos" bash tools/linux/build-llvm.sh
+
+      - name: Configure upstream macOS desktop target
+        working-directory: upstream
+        run: |
+          cmake -S . -B build/macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPAINTSPLASH_DESKTOP=ON \
+            -DPAINTSPLASH_UPDATES=OFF \
+            -DGLSLC="$GLSLC"
+
+      - name: Build paintsplash target (runtime + recompiler, no game code)
+        working-directory: upstream
+        run: ninja -C build/macos paintsplash
+
+      - name: Report build outputs
+        working-directory: upstream
+        run: ls -lh build/macos/paintsplash build/macos/libMoltenVK.dylib
