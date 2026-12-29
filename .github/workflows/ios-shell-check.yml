@@ -1,0 +1,35 @@
+name: iOS shell check
+
+# Compile-checks the Swift iOS shell on a GitHub-hosted macOS runner.
+# This exists so development can continue without owning a Mac.
+# It builds NO game code: no dump, no generated code, no IPA.
+# The final precompiled build must happen on a Mac the user controls,
+# from their own legally dumped game; never upload a dump to GitHub.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  typecheck-ios-shell:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Typecheck Swift shell against the iOS SDK
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos swiftc \
+            -typecheck \
+            -sdk "$SDK_PATH" \
+            -target arm64-apple-ios17.0 \
+            ios-shell/App/*.swift
+
+      - name: Validate plists
+        run: |
+          plutil -lint ios-shell/Resources/Info.plist
+          plutil -lint ios-shell/Resources/App.entitlements
