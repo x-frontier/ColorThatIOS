@@ -176,29 +176,51 @@ must produce the same tables statically:
   linker keeps them; mark table symbols used/exported as needed and
   verify with a link map that no `f_*` was stripped.
 
-### 4. Final link without an Apple SDK
+### 4. Final link without an Apple SDK — tooling implemented (2026-12-29)
 
-- Actions (macOS runner, legitimate SDK) partial-links
+`tools/finale-link/` (see its README; not yet spike-proven):
+
+- `generate_stubs.py`: reads `nm` output (undefined symbols of our
+  own partial/game/registration objects) and emits a stub sysroot of
+  minimal tapi-v4 `.tbd` files grouped by known install name
+  (libSystem, libc++, libc++abi, libobjc, Swift runtime libs,
+  frameworks from `cmake/ios.cmake` + `tools/package-shell-ipa.sh`).
+  ObjC class/ivar symbols route by class-name prefix, Swift symbols
+  by mangled module, C symbols by prefix/exact tables; weak symbols
+  go to `weak-symbols`. Unclassified symbols are reported in
+  `unknown-symbols.txt` (fail with `--strict`) for `--map` pinning —
+  never guessed, since a wrong grouping links but records the wrong
+  library and fails at launch. Our own undefined symbols
+  (`ps_ios_*`, `f_*`, `imp_*`, `g_recomp_*`) are reported separately
+  and never stubbed. Synthetic tests:
+  `tools/finale-link/tests/test_generate_stubs.py` (passing).
+- `link-finale.sh` / `link-finale.bat`: `ld64.lld` (19+; older
+  miswires ObjC selector stubs) final link
+  (`-arch arm64 -platform_version ios 17.0 17.0 -e _main -dead_strip
+  -export_dynamic -ObjC`), force-keeping every `ps_ios_*` bridge
+  symbol (dlsym-resolved in `RuntimeBridge.swift`) and the
+  `g_recomp_*` table globals via `-u`, verified in the link map;
+  then bundle assembly (`Info.plist`, `PkgInfo`,
+  `Payload/<App>.app` zip, unsigned, no embedded
+  signature/entitlements) and printed manual ESign steps. Game
+  objects/registration unit are optional inputs so spike 2 can run
+  shell-only. No embedded frameworks (static SDL3/MoltenVK) — good
+  for ESign.
+- Actions (macOS runner, legitimate SDK) still owes the partial link:
   shell + `paintsplash_runtime` + SDL3 + MoltenVK + glslang +
-  libarchive into one relocatable object (`ld -r`) plus a link
-  manifest (frameworks, deployment target 17.0, entitlements file).
-- Locally, `ld64.lld` (LLVM 19+; older miswires ObjC selector stubs)
-  final-links partial object + game objects + registration unit with
-  `-platform_version ios 17.0 17.0`.
-- SDK problem: `.tbd` stubs normally come from Xcode's iPhoneOS SDK;
-  Apple's license forbids using/redistributing the SDK on non-Apple
-  hardware, so **do not bundle SDK stubs in the repo or artifacts, and
-  do not download SDK mirrors**. Spike instead: generate minimal
-  `.tbd` stubs from the partial object's undefined symbols (our own
-  objects) with known install names (libSystem, libc++, libobjc,
-  Swift runtime, frameworks enumerated in `cmake/ios.cmake` and the
-  shell packaging script). Legal status and completeness (ObjC
-  class/category symbols, Swift stdlib set, weak/re-export symbols,
-  version stamps) are **unverified** — this spike gates the route.
-- Bundle assembly (`Info.plist`, `PkgInfo`, `Payload/<App>.app` zip)
-  ports from `tools/package-shell-ipa.sh`; Swift compilation stays in
-  Actions. No embedded frameworks (static SDL3/MoltenVK) — good for
-  ESign.
+  libarchive into one relocatable object (`ld -r`) plus its `nm -u`
+  undefined-symbol dump and a link manifest (frameworks, deployment
+  target 17.0, entitlements file). Swift compilation stays in
+  Actions.
+- SDK problem unchanged: `.tbd` stubs normally come from Xcode's
+  iPhoneOS SDK; Apple's license forbids using/redistributing the SDK
+  on non-Apple hardware, so **do not bundle SDK stubs in the repo or
+  artifacts, and do not download SDK mirrors**. The generator above
+  copies no SDK content (symbols from our objects, install names are
+  well-known system paths), but generated-stub legal status and
+  completeness (ObjC class/category symbols, Swift stdlib set,
+  weak/re-export symbols, version stamps) remain **unverified** —
+  spike 2 gates the route.
 - ESign/standard cert: fine for AOT. Caveats: bundle ID must match an
   explicit-App-ID provisioning profile if that is what the cert uses
   (shell placeholder is `dev.colorsplash.shell`); and
@@ -213,9 +235,10 @@ must produce the same tables statically:
    `PAINTSPLASH_RECOMP_TARGET=ios` (compile-check, no dump); then
    Windows port; builder runs `jobs=1`, small modules, opt-level 2 on
    the 1 GB PC and measures RAM/time.
-2. Actions partial-link; local `ld64.lld` + generated stubs links the
-   shell (weak empty table); ESign installs; shell boots. Proves
-   link/sign before game objects exist.
+2. Actions partial-link + `nm -u` dump; locally
+   `tools/finale-link/generate_stubs.py --strict` then
+   `link-finale.bat` links the shell (weak empty table); ESign
+   installs; shell boots. Proves link/sign before game objects exist.
 3. Extractor + registration generator + full local link.
 4. Profile entitlements / memory headroom verification on device.
 
