@@ -37,7 +37,7 @@ new file mode 100644
 index 00000000..39cf093b
 --- /dev/null
 +++ b/cmake/ios.cmake
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,125 @@
 +# iOS target (PAINTSPLASH_IOS=ON): static runtime library for
 +# arm64-apple-ios, linked into the app shell at the finale together with
 +# game objects precompiled on a Mac the builder controls.
@@ -60,6 +60,9 @@ index 00000000..39cf093b
 +if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
 +  message(FATAL_ERROR "clang 17 or newer is needed (preserve_most returns)")
 +endif()
++# SDL3's iOS backend is Objective-C; the top-level project() may not have
++# enabled these languages under the Ninja generator.
++enable_language(OBJC OBJCXX)
 +
 +include(cmake/vulkan_parts.cmake NO_POLICY_SCOPE)
 +FetchContent_Declare(vulkan_headers URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz
@@ -110,6 +113,16 @@ index 00000000..39cf093b
 +
 +file(GLOB VK_SOURCES CONFIGURE_DEPENDS runtime/src/vk/*.cpp)
 +list(FILTER VK_SOURCES EXCLUDE REGEX "/vk_vsync\\.cpp$")
++# RUNTIME_SOURCES is a glob of runtime/src/*.cpp (+ hle/, disc/). Two of
++# those files cannot compile for iOS and must be excluded:
++#  - update.cpp includes <llvm/Support/JSON.h>; only device_recomp.cmake
++#    supplies LLVM include dirs, and iOS deliberately has no LLVM/JIT.
++#    Its update:: symbols are only used by desktop/Android updater code.
++#  - platform.cpp's __APPLE__ branch is macOS, not iOS: <libproc.h> /
++#    proc_pid_rusage / proc_pidinfo are not in the iPhoneOS SDK, and
++#    fork()/execv()/setsid() are unavailable on iOS. platform_ios.cpp
++#    implements platform.h with iOS-available Mach/POSIX APIs instead.
++list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/(update|platform)\\.cpp$")
 +# Shared non-desktop helpers the desktop build also reuses (game check /
 +# archive / unpack), excluding JNI and updater pieces.
 +set(IOS_SOURCES
@@ -117,6 +130,7 @@ index 00000000..39cf093b
 +  runtime/src/android/game_archive.cpp
 +  runtime/src/android/unpack.cpp
 +  runtime/src/ios/movie_videotoolbox.cpp
++  runtime/src/ios/platform_ios.cpp
 +  runtime/src/ios/static_recomp_table.cpp)
 +set_source_files_properties(${GX2_SOURCES} ${VK_SOURCES} ${IOS_SOURCES}
 +  PROPERTIES COMPILE_OPTIONS "-include;${CEMU_DIR}/cemu_shim.h")
@@ -175,6 +189,180 @@ index 00000000..82c10b14
 +std::unique_ptr<MovieDecoder> MovieDecoder::open(const std::vector<uint8_t>&) {
 +    return nullptr;  // TODO(ios): VTDecompressionSession H.264 decoder
 +}
+diff --git a/runtime/src/ios/platform_ios.cpp b/runtime/src/ios/platform_ios.cpp
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/runtime/src/ios/platform_ios.cpp
+@@ -0,0 +1,168 @@
++// iOS implementation of platform.h (Phase 2/3).
++//
++// Upstream platform.cpp's __APPLE__ branch is macOS: it uses <libproc.h>
++// (proc_pid_rusage/proc_pidinfo, not in the iPhoneOS SDK) and
++// fork()/execv()/setsid() in start_again() (unavailable on iOS). This
++// unit implements the same interface with iOS-available Mach/POSIX APIs:
++//  - thread naming/QoS, thread CPU time and backtraces as on macOS;
++//  - guest-memory reservation via vm_allocate(VM_FLAGS_FIXED) instead of
++//    mach_vm_allocate;
++//  - memory reporting via task_info / os_proc_available_memory (the
++//    per-process headroom before jetsam, which is what matters on a
++//    4 GB iPhone 13) instead of libproc;
++//  - start_again() cannot re-exec on iOS: it reports failure and the
++//    SwiftUI shell owns relaunch/lifecycle. shown_again() is a no-op.
++// No JIT, no child processes, no downloaded code.
++#include "../platform.h"
++
++#include <execinfo.h>
++#include <fcntl.h>
++#include <mach-o/dyld.h>
++#include <mach/mach.h>
++#include <os/proc.h>
++#include <pthread/qos.h>
++#include <sys/file.h>
++#include <sys/mman.h>
++#include <sys/sysctl.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <string>
++
++namespace platform {
++
++void set_thread_name(const char* name) { pthread_setname_np(name); }
++
++void set_thread_high_priority() {
++    if (getenv("PAINTSPLASH_NO_QOS")) return;
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++}
++
++void prefer_big_cores() {}
++void perf_hint_frame() {}
++int thread_id() { return 0; }
++void set_background_priority(int, bool) {}
++void set_game_priority() {}
++void set_audio_priority() {}
++LowPriority::LowPriority() {}
++void LowPriority::end() {}
++
++uint64_t thread_cpu_us(pthread_t t) {
++    mach_port_t port = pthread_mach_thread_np(t);
++    thread_basic_info_data_t info;
++    mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
++    if (thread_info(port, THREAD_BASIC_INFO, (thread_info_t)&info, &cnt) != KERN_SUCCESS) return 0;
++    return (uint64_t)info.user_time.seconds * 1000000 + info.user_time.microseconds +
++           (uint64_t)info.system_time.seconds * 1000000 + info.system_time.microseconds;
++}
++
++bool map_fixed(void* addr, size_t size) {
++    vm_address_t a = (vm_address_t)addr;
++    return vm_allocate(mach_task_self(), &a, size, VM_FLAGS_FIXED) == KERN_SUCCESS && a == (vm_address_t)addr;
++}
++
++void no_access(void* addr, size_t size) { mprotect(addr, size, PROT_NONE); }
++
++bool guard(void* addr, size_t size) { return map_fixed(addr, size) && mprotect(addr, size, PROT_NONE) == 0; }
++
++void trim_heap() {}
++
++void give_back(void* addr, size_t size) { madvise(addr, size, MADV_DONTNEED); }
++
++uint64_t child_memory(int process) {
++    if (process != getpid()) return 0;  // no child processes on iOS
++    mach_task_basic_info_data_t task{};
++    mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
++    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&task, &n) != KERN_SUCCESS) return 0;
++    return task.resident_size;
++}
++
++double child_seconds(int process) {
++    if (process != getpid()) return 0;
++    task_thread_times_info_data_t times{};
++    mach_msg_type_number_t n = TASK_THREAD_TIMES_INFO_COUNT;
++    if (task_info(mach_task_self(), TASK_THREAD_TIMES_INFO, (task_info_t)&times, &n) != KERN_SUCCESS) return 0;
++    return times.user_time.seconds + times.user_time.microseconds / 1e6 + times.system_time.seconds +
++           times.system_time.microseconds / 1e6;
++}
++
++uint64_t available_memory() { return os_proc_available_memory(); }
++
++uint64_t total_memory() {
++    uint64_t bytes = 0;
++    size_t size = sizeof bytes;
++    return sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0 ? bytes : 0;
++}
++
++bool memory_short() {
++    constexpr int kCritical = 4;
++    int level = 0;
++    size_t size = sizeof level;
++    return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nullptr, 0) == 0 && level >= kCritical;
++}
++
++int process_numbers(char* buf, int size) {
++    mach_task_basic_info_data_t task{};
++    mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
++    task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&task, &n);
++    const int length = snprintf(buf, size, "RSS %llu MB, available %llu MB",
++                                (unsigned long long)task.resident_size >> 20,
++                                (unsigned long long)available_memory() >> 20);
++    return length < 0 ? 0 : std::min(length, size - 1);
++}
++
++void log_line(const char* line) {
++    fputs(line, stderr);
++    fputc('\n', stderr);
++}
++
++void print_backtrace(int fd) {
++    void* frames[64];
++    int nf = backtrace(frames, 64);
++    backtrace_symbols_fd(frames, nf, 2);
++    if (fd >= 0) backtrace_symbols_fd(frames, nf, fd);
++}
++
++static std::string g_program;
++
++void use_program(const std::string& file) { g_program = file; }
++
++std::string program_file() {
++    if (!g_program.empty()) return g_program;
++    char own[4096];
++    uint32_t size = sizeof own;
++    return _NSGetExecutablePath(own, &size) == 0 ? own : "";
++}
++
++int start_again(char**, const std::function<void(bool)>&) {
++    // iOS apps cannot fork/exec a new copy of themselves; the shell
++    // relaunches the runtime in-process instead.
++    return 1;
++}
++
++void shown_again() {}
++
++static std::map<std::string, int> g_locks;
++
++bool lock_file(const std::string& path, bool must) {
++    if (g_locks.contains(path)) return true;
++    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++    if (fd < 0) return !must;
++    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
++        const bool held = errno == EWOULDBLOCK;
++        close(fd);
++        return !must && !held;
++    }
++    g_locks[path] = fd;
++    return true;
++}
++
++void unlock_file(const std::string& path) {
++    std::erase_if(g_locks, [&](const auto& lock) { return (path.empty() || lock.first == path) && (close(lock.second), true); });
++}
++
++}  // namespace platform
 diff --git a/runtime/src/ios/static_recomp_table.cpp b/runtime/src/ios/static_recomp_table.cpp
 new file mode 100644
 index 00000000..3049ea25
