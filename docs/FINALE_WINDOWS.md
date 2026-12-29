@@ -1,0 +1,193 @@
+# Finale without a Mac: Windows recomp tool + local link, ESign signing
+
+Date: 2026-12-29. Constraints (confirmed by the builder): native AOT
+recompilation only (no emulator, no JIT), ESign with a standard
+distribution certificate is kept, no Mac, GitHub Actions available,
+Europe `.wua` dump, Windows PC with 1 GB RAM, iPhone 13 (A15, 4 GB).
+
+Hard rule (unchanged from `docs/BUILD_WITHOUT_MAC.md`): **the dump and
+any recompiled game code never go to GitHub or any cloud service.**
+Actions builds tools and game-free archives; everything that touches the
+dump runs on the builder's own PC; the final IPA is signed in ESign on
+the phone and never distributed.
+
+## Split of work
+
+| Piece | Where | Game code? |
+|---|---|---|
+| `recomp_llvm` host tool (Windows/Linux build, iOS target) | Actions builds, builder runs locally | Tool: no. Running it: yes, local only |
+| `ops.bc` (ops.c bitcode, arm64-apple-ios17.0) | Actions | No |
+| Hooks dir, EUR release map | Repo/Actions | No |
+| `.wua` → `main.rpx` extractor | Actions builds, builder runs locally | Running it: yes, local only |
+| Game objects `m_<hash>.o` | Builder's PC | Yes — never uploaded |
+| Registration unit (generated table) | Generated locally | Yes — never uploaded |
+| Shell+runtime+SDL3+MoltenVK partial link (`ld -r`) | Actions (macOS runner, real SDK) | No |
+| Final link (`ld64.lld`) + bundle assembly | Builder's PC | Yes — local only |
+| Sign + install | ESign on iPhone | — |
+
+## What the patch already provides (2026-12-29)
+
+In `patches/paintsplash/0001-ios-runtime-target.patch`:
+
+1. `cmake/recomp_inputs.cmake`: new `PAINTSPLASH_RECOMP_TARGET=ios`
+   branch — AArch64 LLVM components, `PAINTSPLASH_TARGET_IOS="17.0"`
+   define, ops flags `--target=arm64-apple-ios17.0`. `ops.c` includes
+   only `ppc.h`, so no iPhoneOS sysroot is passed; re-verify if `ops.c`
+   gains SDK includes.
+2. `runtime/src/recomp/target.h`: iOS triple is now checked **before**
+   `_WIN32`, so a Windows-hosted tool with the iOS define emits
+   `arm64-apple-ios17.0` Mach-O objects instead of
+   `aarch64-w64-windows-gnu` objects.
+3. `runtime/tools/recomp_llvm.cpp`: optional `[opt-level]` argument
+   (0–3, validated), forwarded to `CompileOptions::optLevel`. Use `2`
+   on the 1 GB PC; default remains O3.
+4. `CMakeLists.txt`: cache-string documents the `ios` target value.
+
+Not yet proven: CI compile of the tool with `PAINTSPLASH_RECOMP_TARGET=ios`
+(Linux branch), and that emitted objects link against the iOS runtime.
+
+## Still to build
+
+### 1. Windows port of `recomp_llvm`
+
+Today the tool builds only in the Linux CMake branch. Known blockers:
+
+- `runtime/tools/recomp_llvm.cpp` includes `<dirent.h>` for hooks-dir
+  listing — replace with `std::filesystem::directory_iterator`
+  (C++20, portable) or a `_WIN32` `FindFirstFile` path.
+- `runtime/src/recomp/compile.cpp` includes `<sys/wait.h>` /
+  `<unistd.h>` unconditionally (per audit; verify exact lines before
+  editing) — guard with `#ifndef _WIN32`.
+- Worker protocol: on Windows, `compile.cpp` spawns child processes via
+  `platform::start_child` + shared memory and re-enters through
+  `compile_part()` (`compile.h`, `_WIN32` only). The standalone tool's
+  `main` must set `CompileOptions::worker` to self-invocation arguments
+  and dispatch to `compile_part()` when invoked as a worker, the way the
+  desktop app does. Exact worker argument format must be read from
+  `compile.cpp`/`desktop` sources — do not invent it.
+- Release-map `.incbin`: the Linux branch writes `recomp_maps.S` with
+  `.section .rodata`; Windows COFF needs `.rdata` (cf. `RODATA_SECTION`
+  in top-level `CMakeLists.txt`: `.rdata,"dr"` on WIN32). Symbol naming
+  (leading underscore) also differs — verify against how
+  `PAINTSPLASH_RELEASE_MAPS` consumers declare the symbols.
+- CMake: add a Windows host-tool branch (or generalize the Linux branch
+  to `Linux OR WIN32` with the section/symbol differences above),
+  requiring LLVM exactly 23.1.8 with AArch64 codegen, zlib.
+- `EmitDwarfUnwind`: `codegen.cpp` sets it `Always` only for macOS.
+  Whether iOS objects need it for backtraces/EH is unverified — decide
+  by spike (link + crash-backtrace test), not by guessing.
+
+RAM/time on the 1 GB PC is the main risk: per-worker estimate is
+160 MB + 8 bytes/work-unit (`runtime/src/recomp/jobs.h`); default module
+size 16,000 work (`compile.h:kModuleSize`) ≈ 288 MB/worker. Run
+`jobs=1`, smaller work-per-module (e.g. 4000), opt-level 2. Peak RSS
+and wall time are unknown until measured on that PC. If it OOMs at
+every module size, fallbacks are AOT-compile on the iPhone and export
+objects (larger engineering: LLVM-for-iOS + fork→threads) or a
+borrowed/rented Mac (`docs/BUILD_WITHOUT_MAC.md`).
+
+### 2. `.wua` → `main.rpx` extractor
+
+`recomp_llvm` takes an RPX, not a `.wua`. Upstream already parses `.wua`:
+`runtime/src/disc/wua.h` (`disc::Archive::open(fd, err)`,
+`files()`, `extract_some(outDir, want, stop)`, `extract(...)`).
+Plan: small host tool `wua_extract` linking `runtime/src/disc/wua.cpp`
++ vendored zstd (`zstd_dec` target) that opens the builder's `.wua`,
+lists files, and extracts only `code/main.rpx` (verify exact in-archive
+path from a real dump listing; do not assume). Actions builds the
+binary; it runs locally. Also verify title ID / EUR v0 identity before
+recompilation (release map + hash check, as the shell staging does).
+
+### 3. Registration-unit generator
+
+`recomp_llvm` emits only `m_<hash>.o` objects. Static linking needs a
+generated unit defining the strong symbols that
+`runtime/src/ios/static_recomp_table.cpp` currently provides weakly:
+
+```c
+const RecompEntry* g_recomp_funcs;        // {uint32_t addr; PpcFunc fn}
+unsigned g_recomp_func_count;
+const RecompImport* g_recomp_imports;     // {slot, addr, lib, name, is_func, fn}
+unsigned g_recomp_import_count;
+uint32_t g_recomp_entry_point;
+```
+
+(`runtime/include/recomp_table.h`.) On desktop/Android,
+`runtime/src/recomp/loader.cpp` fills these after JITLink lookup of
+`f_<addr>` game functions and `imp_<lib>_<name>` imports; the generator
+must produce the same tables statically:
+
+- Inputs (all local): the RPX analysis the tool already does (function
+  list, imports, entry point) — ideally `recomp_llvm` itself gains a
+  `--emit-table` mode reusing its `Program`/plan data instead of a
+  separate parser re-deriving it. That is the design preference; a
+  standalone generator parsing object symbol tables is the fallback and
+  must be checked against loader semantics (which functions are
+  included, import slot assignment, weak/strong import stubs).
+- Output: one `.cpp`/`.c` file with `extern "C"` declarations of every
+  `f_XXXXXXXX` / `imp_...` symbol and the five table definitions,
+  sorted by guest address if the runtime expects sorted lookup (verify
+  in loader/runtime lookup code before generating).
+- The generated file contains game addresses/import names: generated
+  and kept locally, never committed or uploaded.
+- Dead-strip control: table must reference every function so the
+  linker keeps them; mark table symbols used/exported as needed and
+  verify with a link map that no `f_*` was stripped.
+
+### 4. Final link without an Apple SDK
+
+- Actions (macOS runner, legitimate SDK) partial-links
+  shell + `paintsplash_runtime` + SDL3 + MoltenVK + glslang +
+  libarchive into one relocatable object (`ld -r`) plus a link
+  manifest (frameworks, deployment target 17.0, entitlements file).
+- Locally, `ld64.lld` (LLVM 19+; older miswires ObjC selector stubs)
+  final-links partial object + game objects + registration unit with
+  `-platform_version ios 17.0 17.0`.
+- SDK problem: `.tbd` stubs normally come from Xcode's iPhoneOS SDK;
+  Apple's license forbids using/redistributing the SDK on non-Apple
+  hardware, so **do not bundle SDK stubs in the repo or artifacts, and
+  do not download SDK mirrors**. Spike instead: generate minimal
+  `.tbd` stubs from the partial object's undefined symbols (our own
+  objects) with known install names (libSystem, libc++, libobjc,
+  Swift runtime, frameworks enumerated in `cmake/ios.cmake` and the
+  shell packaging script). Legal status and completeness (ObjC
+  class/category symbols, Swift stdlib set, weak/re-export symbols,
+  version stamps) are **unverified** — this spike gates the route.
+- Bundle assembly (`Info.plist`, `PkgInfo`, `Payload/<App>.app` zip)
+  ports from `tools/package-shell-ipa.sh`; Swift compilation stays in
+  Actions. No embedded frameworks (static SDL3/MoltenVK) — good for
+  ESign.
+- ESign/standard cert: fine for AOT. Caveats: bundle ID must match an
+  explicit-App-ID provisioning profile if that is what the cert uses
+  (shell placeholder is `dev.colorsplash.shell`); and
+  `increased-memory-limit` survives signing only if the profile
+  authorizes it — verify the actual profile entitlements and measure
+  `os_proc_available_memory` headroom on device. "Standard cert" alone
+  does not tell us explicit vs wildcard profile.
+
+## Spike order
+
+1. Actions builds Linux `recomp_llvm` with
+   `PAINTSPLASH_RECOMP_TARGET=ios` (compile-check, no dump); then
+   Windows port; builder runs `jobs=1`, small modules, opt-level 2 on
+   the 1 GB PC and measures RAM/time.
+2. Actions partial-link; local `ld64.lld` + generated stubs links the
+   shell (weak empty table); ESign installs; shell boots. Proves
+   link/sign before game objects exist.
+3. Extractor + registration generator + full local link.
+4. Profile entitlements / memory headroom verification on device.
+
+If spike 1 OOMs at every module size → iPhone-AOT-export or Mac
+fallback. If spike 2 fails → Mac route only
+(`docs/BUILD_WITHOUT_MAC.md`).
+
+## Unknowns (flagged, not guessed)
+
+- LLVM peak RSS / wall time on the specific 1 GB PC; its CPU.
+- `ppc.h` SDK-independence for ops bitcode (currently believed, verify).
+- iOS unwind (`EmitDwarfUnwind`) requirement.
+- Generated-`.tbd` legality and completeness (Swift/ObjC symbols).
+- Builder's ESign profile type; `increased-memory-limit` authorization.
+- Exact `.wua` in-archive path for `main.rpx`; worker self-invocation
+  argument format; table sort-order expectation; import stub semantics.
+- Shell↔runtime entry wiring (Phase 3) — needed by every route.

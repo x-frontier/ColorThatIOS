@@ -19,6 +19,15 @@ index 6ce0ca41..b9f3be63 100644
  elseif(WIN32 OR (PAINTSPLASH_DESKTOP AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")))
    include(cmake/desktop.cmake NO_POLICY_SCOPE)
  
+@@ -179,7 +183,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+   if(NOT LLVM_PACKAGE_VERSION STREQUAL "23.1.8")
+     message(FATAL_ERROR "recomp_llvm needs LLVM 23.1.8, found ${LLVM_PACKAGE_VERSION}")
+   endif()
+-  set(PAINTSPLASH_RECOMP_TARGET aarch64 CACHE STRING "CPU recomp_llvm compiles for: aarch64 or x86_64")
++  set(PAINTSPLASH_RECOMP_TARGET aarch64 CACHE STRING "CPU recomp_llvm compiles for: aarch64, x86_64 or ios (arm64-apple-ios17.0 Mach-O objects)")
+   include(cmake/recomp_inputs.cmake)
+   llvm_map_components_to_libnames(PAINTSPLASH_LLVM_LIBS core bitreader bitwriter passes ${RECOMP_LLVM_TARGET} target mc)
+   file(WRITE ${CMAKE_BINARY_DIR}/recomp_maps.S
 @@ -199,8 +203,11 @@ paintsplash_release_cs_eur_end:
    target_link_libraries(recomp_llvm PRIVATE ${PAINTSPLASH_LLVM_LIBS} ZLIB::ZLIB)
  
@@ -163,6 +172,26 @@ index 00000000..39cf093b
 +# NOTE: no device_recomp.cmake, no ffmpeg.cmake, no updater target.
 +# The finale link adds the precompiled game objects; their registration
 +# unit fills g_recomp_funcs/g_recomp_imports (static_recomp_table.cpp).
+diff --git a/cmake/recomp_inputs.cmake b/cmake/recomp_inputs.cmake
+index 00000000..00000000 100644
+--- a/cmake/recomp_inputs.cmake
++++ b/cmake/recomp_inputs.cmake
+@@ -10,5 +10,14 @@ set(RECOMP_CODEGEN_FILES runtime/src/recomp/codegen.cpp runtime/src/recomp/codegen.h runtime/src/recomp/locals.cpp
+     runtime/src/recomp/locals.h runtime/src/recomp/target.h runtime/include/ppc.h runtime/include/ppc_nan.h)
+-if(PAINTSPLASH_RECOMP_TARGET STREQUAL "x86_64")
++# ColorThatIOS finale: host recomp_llvm emitting arm64-apple-ios Mach-O
++# objects (deployment target 17.0, docs/IOS_TARGET.md). The tool runs on
++# the builder's own machine; CI only builds the tool, never runs it on a
++# dump. ops.c includes only ppc.h, so no iPhoneOS sysroot is passed --
++# verify that stays true if ops.c gains SDK includes.
++if(PAINTSPLASH_RECOMP_TARGET STREQUAL "ios")
++  set(RECOMP_LLVM_TARGET aarch64codegen aarch64desc aarch64info)
++  set(RECOMP_TARGET_DEFINE "PAINTSPLASH_TARGET_IOS=\"17.0\"")
++  set(RECOMP_OPS_FLAGS --target=arm64-apple-ios17.0)
++elseif(PAINTSPLASH_RECOMP_TARGET STREQUAL "x86_64")
+   set(RECOMP_LLVM_TARGET x86codegen x86desc x86info)
+   set(RECOMP_TARGET_DEFINE PAINTSPLASH_TARGET_X86_64=1)
+   set(RECOMP_OPS_FLAGS --target=x86_64-linux-android30 -march=x86-64-v2)
 diff --git a/runtime/src/ios/movie_videotoolbox.cpp b/runtime/src/ios/movie_videotoolbox.cpp
 new file mode 100644
 index 00000000..82c10b14
@@ -404,10 +433,11 @@ index d185fe83..81206373 100644
 +++ b/runtime/src/recomp/target.h
 @@ -19,6 +19,8 @@ static inline void init_asm_printer() { LLVMInitializeX86AsmPrinter(); }
  #else
- #ifdef _WIN32
- constexpr const char* kTargetTriple = "aarch64-w64-windows-gnu";
-+#elif defined(PAINTSPLASH_TARGET_IOS)
+-#ifdef _WIN32
++#if defined(PAINTSPLASH_TARGET_IOS)
 +constexpr const char* kTargetTriple = "arm64-apple-ios" PAINTSPLASH_TARGET_IOS;
++#elif defined(_WIN32)
+ constexpr const char* kTargetTriple = "aarch64-w64-windows-gnu";
  #elif defined(PAINTSPLASH_TARGET_MACOS)
  constexpr const char* kTargetTriple = "arm64-apple-macosx" PAINTSPLASH_TARGET_MACOS;
  #else
@@ -726,3 +756,27 @@ index 49cdfaf3..00000000 100644
 +    } else if (!indices.n) {
          vkCmdDraw(cmd, count, instances, baseVertex, 0);
      } else {
+diff --git a/runtime/tools/recomp_llvm.cpp b/runtime/tools/recomp_llvm.cpp
+index 00000000..00000000 100644
+--- a/runtime/tools/recomp_llvm.cpp
++++ b/runtime/tools/recomp_llvm.cpp
+@@ -18,7 +18,7 @@ static std::string slurp(const std::string& p) {
+ 
+ int main(int argc, char** argv) {
+     if (argc < 5) {
+-        fprintf(stderr, "usage: %s RPX OPS_BC HOOKS_DIR OUTDIR [work-per-module] [jobs]\n", argv[0]);
++        fprintf(stderr, "usage: %s RPX OPS_BC HOOKS_DIR OUTDIR [work-per-module] [jobs] [opt-level]\n", argv[0]);
+         return 2;
+     }
+     recomp::CompileOptions opt;
+@@ -40,6 +40,10 @@ int main(int argc, char** argv) {
+     opt.cpu = "generic";
+     if (argc > 5) opt.moduleSize = strtoul(argv[5], nullptr, 10);
+     if (argc > 6) opt.jobs = (unsigned)strtoul(argv[6], nullptr, 10);
++    // ColorThatIOS finale on a 1 GB PC: -O2 trades some runtime speed for
++    // much lower compile memory than the O3 default (compile.h).
++    if (argc > 7) opt.optLevel = atoi(argv[7]);
++    if (opt.optLevel < 0 || opt.optLevel > 3) { fprintf(stderr, "opt-level must be 0-3\n"); return 2; }
+     recomp::CompileResult res;
+     std::string err;
+     bool ok = recomp::compile_game(opt, res, err);
