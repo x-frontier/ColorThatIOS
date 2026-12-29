@@ -4,13 +4,13 @@
 # What this contains: only our own Swift shell (dump-import UI, controller
 # mapping, touch GamePad surface, lifecycle handling). NO game code, NO
 # game assets, NO dump, no keys. Game files are never baked in here:
-# Tiago's own EUR dump is added only at the finale, on a Mac he controls,
-# where the game code is precompiled and linked in; assets then import
-# on-device. See README.md, "The finale flow".
+# the builder's own EUR dump is recompiled and linked in only at the
+# no-Mac finale on a machine they control (docs/FINALE_WINDOWS.md);
+# assets then import on-device. See README.md, "The finale flow".
 #
-# The IPA is UNSIGNED on purpose. Sign it with your own free Apple ID at
-# install time (iloader / Sideloadly / SideStore from Windows). Free-ID
-# signing lasts 7 days and allows 3 sideloaded apps at once.
+# The IPA is UNSIGNED on purpose. Sign it at install time with ESign
+# using the standard (distribution) certificate, same as the finale
+# IPA; bundle id must match the provisioning profile if it is explicit.
 #
 # Runs on macOS (GitHub-hosted macos-latest runner, or any Mac with Xcode).
 # Output: dist/ColorSplashShell-unsigned.ipa
@@ -91,7 +91,7 @@ PLIST_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_DIR/Inf
   || fail "CFBundleIdentifier is '$PLIST_ID', expected '$BUNDLE_ID'"
 
 # Strip any ad-hoc signature the linker added: this IPA is unsigned by
-# design and gets signed with the user's own Apple ID at install time.
+# design and gets signed in ESign at install time.
 # No entitlements are embedded in the shell build (it needs none; the
 # finale build decides increased-memory-limit with its provisioning).
 codesign --remove-signature "$APP_DIR/$APP_NAME" 2>/dev/null || true
@@ -113,4 +113,4 @@ echo "==> IPA contents"
 unzip -l "$IPA_PATH"
 ls -lh "$IPA_PATH"
 echo "Done: $IPA_PATH (unsigned shell only — no game code/assets inside)."
-echo "Sign + install with your free Apple ID via iloader/Sideloadly/SideStore."
+echo "Sign + install in ESign with your standard certificate."
