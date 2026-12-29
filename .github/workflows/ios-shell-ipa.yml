@@ -1,0 +1,56 @@
+name: iOS shell IPA (unsigned, no game code)
+
+# Builds the Swift SHELL ONLY into an unsigned IPA so it can be
+# sideload-tested on a real iPhone. This contains NO game code, NO game
+# assets, NO dump and no keys — game files are never baked in here.
+# Tiago's own EUR dump is added only at the finale, on a Mac he controls
+# (game code precompiled + linked there; assets import on-device).
+# Never upload a dump, generated code, or a finale IPA to GitHub.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios-shell/**"
+      - "tools/package-shell-ipa.sh"
+      - ".github/workflows/ios-shell-ipa.yml"
+
+jobs:
+  build-shell-ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Package unsigned shell IPA
+        run: bash tools/package-shell-ipa.sh
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ColorSplashShell-unsigned-ipa
+          path: dist/ColorSplashShell-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summary
+        run: |
+          {
+            echo "## ColorSplashShell-unsigned.ipa"
+            echo ""
+            echo "Unsigned **shell-only** IPA: dump-import UI, controller"
+            echo "mapping, touch GamePad surface. **No game code or assets**"
+            echo "are inside — the game is added only at the finale build"
+            echo "on a Mac you control, from your own dump."
+            echo ""
+            echo "To test on iPhone: download the"
+            echo "\`ColorSplashShell-unsigned-ipa\` artifact, unzip it, and"
+            echo "sign/install the .ipa with your free Apple ID using"
+            echo "iloader (recommended), Sideloadly, or SideStore from"
+            echo "Windows. Free-ID signing lasts **7 days** (refresh in"
+            echo "SideStore or reinstall), max 3 sideloaded apps."
+            echo "Enable Developer Mode on the iPhone and trust the"
+            echo "developer profile after installing."
+          } >> "$GITHUB_STEP_SUMMARY"
