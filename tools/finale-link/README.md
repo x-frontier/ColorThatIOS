@@ -80,6 +80,17 @@ python3 tools/finale-link/tests/test_generate_stubs.py
 ```
 
 Synthetic `nm` output only; no SDK, dump, or game code involved.
-The link scripts themselves are unproven until spike 2 runs against a
-real Actions partial link (see `docs/FINALE_WINDOWS.md` unknowns:
+
+```sh
+CLANG=clang LLVM_NM=llvm-nm LD64_LLD=ld64.lld \
+  bash tools/finale-link/tests/spike_synthetic_link.sh
+```
+
+Proven 2026-12-29 on Linux (LLVM 23.1.8): a freestanding
+`arm64-apple-ios17.0` object exporting the `ps_ios_*` bridge and
+`g_recomp_*` globals, stubbed from its own undefined symbols and
+final-linked by `link-finale.sh`, produces an unsigned IPA whose
+binary is Mach-O 64-bit arm64 (`NOUNDEFS|DYLDLINK|TWOLEVEL|PIE`)
+with all bridge/table symbols present. Still unproven against a real
+Actions partial link (see `docs/FINALE_WINDOWS.md` unknowns:
 generated-stub legality/completeness, Swift/ObjC symbol coverage).
