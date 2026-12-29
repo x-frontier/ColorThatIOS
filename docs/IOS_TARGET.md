@@ -179,3 +179,33 @@ interpolation, one-screen layout, plain saves first.
 5. Lifecycle/filesystem/audio-session platform layer; dump import.
 6. Only then: link precompiled game objects (Phase 1b, Mac Tiago controls)
    and boot to title on the iPhone 13.
+
+
+## Phase 2+3 groundwork status (2026-12-29)
+
+Done in-repo (source only, no game code):
+
+- Shell IPA proven on Tiago's iPhone 13 (iOS 27.2.1): sideload, `.wua`
+  import/staging, touch strip, layout modes. Controller readout test
+  still pending Tiago.
+- Spike 2 authored: `spikes/sdl3-moltenvk/` (SDL3 3.4.22 + MoltenVK
+  1.4.2 iOS static + volk/headers 1.4.370.0) with workflow
+  `ios-sdl3-moltenvk-spike.yml`. **Not yet run in CI** — workflow files
+  cannot be pushed via the GitHub connector (403 workflows permission)
+  and await web-UI creation.
+- Spike 3 authored as patches: `patches/paintsplash/0001-ios-runtime-target.patch`
+  against upstream `34b382e` (`git apply --check` verified locally):
+  `PAINTSPLASH_IOS` branch, `cmake/ios.cmake` static runtime (no LLVM,
+  no JIT, no updater, no FFmpeg), iOS target triple, VideoToolbox stub,
+  weak static recomp table. Workflow `ios-runtime-build.yml` authored,
+  also awaiting web-UI creation; runtime compile is **unproven**.
+- Spike 4 (rect pipeline): design only, logged at the feature gate.
+  Rect draws still vanish on Metal until VS expansion lands.
+- Spike 5/6 (lifecycle/filesystem/entry wiring, finale objects,
+  boot-to-title): not started; finale still needs a Mac Tiago controls
+  and his own EUR v0 dump hash-verified there.
+
+Likely first CI failures: SDL3 iOS configure under the minimal toolchain
+find-root modes; macOS-flavoured `__APPLE__` paths in platform/shared
+sources; glslc availability; libarchive cross-compile. Targets unchanged:
+iPhone 13 4 GB, native 30 fps, ≤720p, no interpolation.
