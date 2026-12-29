@@ -13,18 +13,29 @@ code recompiled on the builder's Mac from their own dump (see
   security-scoped bookmark persistence. Advisory only; the finale
   `main.rpx` SHA-256 check is authoritative.
 - `App/GameSession.swift` — import staging into the container (off-main
-  copy), session states, scenePhase pause/resume, memory-warning cache
-  purge (4 GB iPhone 13 target).
+  copy), session states, scenePhase pause/resume + save-on-leave,
+  memory-warning response, AVAudioSession playback category, bridge
+  callback handling (rumble/manual/mic/fatal/log).
+- `App/RuntimeBridge.swift` — Swift side of the `ps_ios_*` C bridge
+  (`runtime/src/ios/ios_bridge.h` in the Paint Splash patch). Symbols
+  are resolved with `dlsym(RTLD_DEFAULT)` so the shell builds/runs
+  standalone without the runtime archive; the finale link must
+  force-keep the `ps_ios_*` symbols (see the file header).
 - `App/ContainerLayout.swift` — Application Support layout
-  (Game/Saves/Config/Cache) + Documents/Exports for Files sharing.
+  (Game/Saves/Config/Cache/Work) + Documents/Exports for Files sharing.
 - `App/ControllerManager.swift` — GameController discovery + Wii U pad
-  button/stick mapping model for a Bluetooth controller.
+  button/stick mapping (VPAD bits for `ps_ios_set_pad`) and rumble
+  playback via controller haptics.
 - `App/GamePadTouchModel.swift` — touch GamePad layout modes and
   normalised 854x480 coordinate conversion.
 - `App/ContentView.swift` — document-picker import (folder or `.wua`),
-  validation warnings, touch surface, layout picker, controller status.
-- `App/MetalPlaceholderView.swift` — placeholder surface until the
-  SDL3/MoltenVK runtime view replaces it (Phase 3).
+  validation warnings, touch surface forwarded to `ps_ios_set_touch`,
+  controller snapshots forwarded to `ps_ios_set_pad`, layout +
+  resolution-scale pickers, electronic-manual sheet.
+- `App/MetalSurfaceView.swift` — CAMetalLayer-backed surface handed to
+  the runtime via `ps_ios_set_surface`/`ps_ios_set_layout` (TV +
+  GamePad rects per layout mode). Dark background until the runtime
+  presents into it.
 
 ## Try it (requires a Mac with Xcode)
 

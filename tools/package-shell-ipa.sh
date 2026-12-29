@@ -45,7 +45,12 @@ mkdir -p "$APP_DIR" dist
 echo "==> Compiling shell (${#SWIFT_SOURCES[@]} Swift files) for $TARGET"
 # Frameworks match the shell's imports: SwiftUI, UIKit, Foundation,
 # GameController, MetalKit (+Metal), CoreGraphics, UniformTypeIdentifiers,
-# Combine. -parse-as-library because the app entry point uses @main.
+# Combine, AVFoundation (audio session), QuartzCore (CAMetalLayer),
+# SafariServices (electronic manual), CoreHaptics (controller rumble).
+# -parse-as-library because the app entry point uses @main.
+# The ps_ios_* runtime bridge is resolved via dlsym (RuntimeBridge.swift)
+# so this shell-only link needs no runtime archive; the finale link must
+# force-keep the ps_ios_* symbols (see RuntimeBridge.swift).
 xcrun --sdk iphoneos swiftc \
   -O \
   -parse-as-library \
@@ -61,6 +66,10 @@ xcrun --sdk iphoneos swiftc \
   -framework CoreGraphics \
   -framework UniformTypeIdentifiers \
   -framework Combine \
+  -framework AVFoundation \
+  -framework QuartzCore \
+  -framework SafariServices \
+  -framework CoreHaptics \
   -o "$APP_DIR/$APP_NAME" \
   "${SWIFT_SOURCES[@]}"
 

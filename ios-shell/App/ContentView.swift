@@ -1,3 +1,4 @@
+import SafariServices
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -11,7 +12,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            MetalPlaceholderView()
+            MetalSurfaceView(mode: gamePadMode)
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -21,6 +22,22 @@ struct ContentView: View {
                 }
                 statusCard
                     .padding()
+            }
+        }
+        .onAppear {
+            session.controllerManager = controller
+            session.forwardPad(controller.snapshot)
+        }
+        .onChange(of: controller.snapshot) { _, snapshot in
+            session.forwardPad(snapshot)
+        }
+        .sheet(isPresented: Binding(
+            get: { session.manualURL != nil },
+            set: { if !$0 { session.manualURL = nil } })
+        ) {
+            if let url = session.manualURL {
+                SafariView(url: url)
+                    .ignoresSafeArea()
             }
         }
         .fileImporter(
@@ -41,8 +58,8 @@ struct ContentView: View {
     }
 
     /// Touch GamePad surface (painting/cards/cutouts). Reports normalised
-    /// coordinates via GamePadTouchModel; the runtime consumes them in
-    /// Phase 3/4.
+    /// coordinates via GamePadTouchModel, forwarded to the runtime
+    /// through ps_ios_set_touch.
     private var gamePadSurface: some View {
         GeometryReader { geometry in
             RoundedRectangle(cornerRadius: 12)
@@ -55,12 +72,16 @@ struct ContentView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            lastTouch = GamePadLayout.normalisedTouch(
+                            let touch = GamePadLayout.normalisedTouch(
                                 location: value.location, in: geometry.size, isDown: true)
+                            lastTouch = touch
+                            session.forwardTouch(touch)
                         }
                         .onEnded { value in
-                            lastTouch = GamePadLayout.normalisedTouch(
+                            let touch = GamePadLayout.normalisedTouch(
                                 location: value.location, in: geometry.size, isDown: false)
+                            lastTouch = touch
+                            session.forwardTouch(touch)
                         }
                 )
         }
@@ -125,6 +146,13 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
+
+            Picker("Resolution scale", selection: $session.resolutionScale) {
+                Text("50%").tag(Float(0.5))
+                Text("75%").tag(Float(0.75))
+                Text("100%").tag(Float(1.0))
+            }
+            .pickerStyle(.segmented)
         }
         .padding()
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -139,13 +167,29 @@ struct ContentView: View {
             return "Importing… \(Int(progress * 100))%"
         case .readyToLaunch:
             return "Dump staged: \(session.dumpInfo?.summary ?? "in container"). "
-                + "Runtime not linked yet (Phase 2–3)."
+                + (RuntimeBridge.shared.isAvailable
+                    ? "Runtime linked; ready to launch."
+                    : "Shell-only build: runtime not linked.")
         case .running:
-            return "Placeholder surface running. The real runtime links in Phase 3."
+            return session.micListening
+                ? "Running. GamePad microphone listening."
+                : "Running."
         case .paused:
             return "Paused."
         case .failed(let message):
             return "Failed: \(message)"
         }
     }
+}
+
+/// Electronic-manual viewer (bridge open_manual callback). The session
+/// pauses the game before presenting this.
+private struct SafariView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        SFSafariViewController(url: url)
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }

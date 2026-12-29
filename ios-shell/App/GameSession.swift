@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SwiftUI
 import UIKit
@@ -6,8 +7,9 @@ import UIKit
 ///
 /// Owns: dump import/validation, container layout, pause/resume on
 /// backgrounding, and the memory-pressure response. The statically linked
-/// Paint Splash runtime plugs into launch()/pause() in Phase 3; until then
-/// the placeholder Metal surface stands in for it.
+/// Paint Splash runtime is driven through RuntimeBridge (ps_ios_*);
+/// in shell-only builds the bridge is unavailable and launch() reports
+/// that instead of pretending to run.
 ///
 /// Memory: target device is a 4 GB iPhone 13. Assume jetsam is close: drop
 /// caches on memory warning, never hold the whole dump in RAM, and keep
@@ -26,6 +28,23 @@ final class GameSession: ObservableObject {
     @Published private(set) var state: State = .noDumpImported
     @Published private(set) var dumpInfo: GameDumpInfo?
     @Published private(set) var lastMemoryWarning: Date?
+    /// Electronic-manual link the game opened (bridge callback); the
+    /// shell presents it and pauses, per the bridge contract.
+    @Published var manualURL: URL?
+    /// Game is listening to the GamePad microphone (bridge callback).
+    /// Capture itself is not wired yet; this drives UI state only.
+    @Published private(set) var micListening = false
+    /// Last runtime log line (bridge callback), for the status card.
+    @Published private(set) var lastRuntimeLog: String?
+
+    /// Rendering resolution scale (1.0 = native; <=720p target on the
+    /// 4 GB device is tuned via this, docs/IOS_TARGET.md).
+    @Published var resolutionScale: Float = 1.0 {
+        didSet { RuntimeBridge.shared.setResolutionScale(resolutionScale) }
+    }
+
+    /// Set by ContentView so rumble callbacks reach the controller.
+    weak var controllerManager: ControllerManager?
 
     private var memoryWarningObserver: NSObjectProtocol?
     private var wasRunningBeforeBackground = false
@@ -47,6 +66,34 @@ final class GameSession: ObservableObject {
             object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.handleMemoryWarning() }
+        }
+        registerBridgeCallbacks()
+    }
+
+    /// Bridge callbacks arrive on the main queue (RuntimeBridge hops);
+    /// hop to the main actor for session state.
+    private func registerBridgeCallbacks() {
+        let bridge = RuntimeBridge.shared
+        bridge.onLog = { [weak self] line in
+            Task { @MainActor in self?.lastRuntimeLog = line }
+        }
+        bridge.onRumble = { [weak self] pattern, bits in
+            Task { @MainActor in
+                self?.controllerManager?.playRumble(pattern: pattern, bits: bits)
+            }
+        }
+        bridge.onOpenManual = { [weak self] link in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.state == .running { self.pause() }
+                self.manualURL = URL(string: link)
+            }
+        }
+        bridge.onMicListening = { [weak self] on in
+            Task { @MainActor in self?.micListening = on }
+        }
+        bridge.onFatal = { [weak self] message in
+            Task { @MainActor in self?.state = .failed(message: message) }
         }
     }
 
@@ -122,21 +169,69 @@ final class GameSession: ObservableObject {
 
     func launch() {
         guard state == .readyToLaunch || state == .paused else { return }
-        // TODO(Phase 3): start/resume the statically linked runtime here.
-        state = .running
+        let bridge = RuntimeBridge.shared
+        guard bridge.isAvailable else {
+            state = .failed(
+                message: "Runtime not linked in this shell-only build. "
+                    + "The finale build links the Paint Splash runtime.")
+            return
+        }
+        configureAudioSession()
+        if bridge.isStarted {
+            // ps_ios_start is once per process; relaunch just unpauses.
+            bridge.setPaused(false)
+            state = .running
+            return
+        }
+        guard ContainerLayout.hasExtractedGame else {
+            state = .failed(
+                message: "Only a staged .wua was found. The runtime needs an "
+                    + "extracted dump (code/content/meta); .wua extraction "
+                    + "is not wired yet.")
+            return
+        }
+        try? ContainerLayout.ensureDirectories()
+        switch bridge.start(
+            gameDir: ContainerLayout.gameDirectory,
+            saveDir: ContainerLayout.savesDirectory,
+            cacheDir: ContainerLayout.cacheDirectory,
+            workDir: ContainerLayout.workDirectory)
+        {
+        case .some(0), .some(1):
+            bridge.setResolutionScale(resolutionScale)
+            bridge.setPaused(false)
+            state = .running
+        default:
+            state = .failed(message: "Runtime failed to start (invalid container paths).")
+        }
     }
 
     func pause() {
         guard state == .running else { return }
-        // TODO(Phase 3): pause GPU submission and guest threads cleanly.
+        RuntimeBridge.shared.setPaused(true)
         state = .paused
     }
 
+    /// SDL is audio-only on iOS and opens its device inside the runtime;
+    /// the shell owns the AVAudioSession category. Playback (not ambient)
+    /// so game audio ignores the silent switch, matching other ports.
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default)
+        try? session.setActive(true)
+    }
+
     /// scenePhase hook from the App scene. Backgrounding pauses before iOS
-    /// suspends us; foregrounding resumes only if we were running.
+    /// suspends us and takes the last-session save; foregrounding resumes
+    /// only if we were running. Inactive (e.g. manual sheet, app switcher
+    /// peek) pauses without the save.
     func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
-        case .background, .inactive:
+        case .background:
+            wasRunningBeforeBackground = (state == .running)
+            if state == .running { pause() }
+            RuntimeBridge.shared.saveOnLeave()
+        case .inactive:
             wasRunningBeforeBackground = (state == .running)
             if state == .running { pause() }
         case .active:
@@ -149,11 +244,32 @@ final class GameSession: ObservableObject {
         }
     }
 
-    /// Memory-pressure response: drop rebuildable caches first. With the
-    /// runtime linked (Phase 3) it also drops shader/pipeline caches here
-    /// rather than letting jetsam kill the app on the 4 GB device.
+    /// Memory-pressure response: with the runtime linked it drops
+    /// rebuildable renderer caches (ps_ios_memory_warning); the shell
+    /// must not delete the cache directory under a running runtime.
+    /// Shell-only builds purge the directory as before.
     func handleMemoryWarning() {
         lastMemoryWarning = Date()
-        ContainerLayout.purgeCaches()
+        if RuntimeBridge.shared.isStarted {
+            RuntimeBridge.shared.memoryWarning()
+        } else {
+            ContainerLayout.purgeCaches()
+        }
+    }
+
+    // MARK: - Input forwarding
+
+    /// Merged controller state -> ps_ios_set_pad (VPAD bits).
+    func forwardPad(_ snapshot: ControllerManager.Snapshot) {
+        RuntimeBridge.shared.setPad(
+            buttons: snapshot.vpadButtons,
+            leftStick: (snapshot.leftStick.x, snapshot.leftStick.y),
+            rightStick: (snapshot.rightStick.x, snapshot.rightStick.y))
+    }
+
+    /// Touch-strip state -> ps_ios_set_touch (0...1, top-left origin).
+    func forwardTouch(_ touch: GamePadTouch) {
+        RuntimeBridge.shared.setTouch(
+            down: touch.isDown, x: Float(touch.x), y: Float(touch.y))
     }
 }

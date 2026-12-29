@@ -95,5 +95,11 @@
 	<true/>
 	<key>GCSupportsGameControllers</key>
 	<true/>
+	<!-- Bluetooth controller discovery (GameController) and the GamePad
+	     microphone the game can listen to (bridge mic_listening). -->
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>Color Splash uses Bluetooth to connect your game controller.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Color Splash uses the microphone for GamePad microphone features in-game.</string>
 </dict>
 </plist>

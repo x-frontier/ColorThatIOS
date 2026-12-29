@@ -11,6 +11,7 @@ import Foundation
 ///     Saves/       in-game saves (plain saves first; states gated, see docs)
 ///     Config/      runtime + shell settings
 ///     Cache/       shader/pipeline caches — safe to drop under memory pressure
+///     Work/        runtime working directory (captures/debug output)
 ///   Documents/
 ///     Exports/     save backups the user can copy out via Files
 enum ContainerLayout {
@@ -26,10 +27,12 @@ enum ContainerLayout {
     static var savesDirectory: URL { applicationSupport.appendingPathComponent("Saves") }
     static var configDirectory: URL { applicationSupport.appendingPathComponent("Config") }
     static var cacheDirectory: URL { applicationSupport.appendingPathComponent("Cache") }
+    static var workDirectory: URL { applicationSupport.appendingPathComponent("Work") }
     static var exportsDirectory: URL { documents.appendingPathComponent("Exports") }
 
     static let allDirectories: [URL] = [
-        gameDirectory, savesDirectory, configDirectory, cacheDirectory, exportsDirectory,
+        gameDirectory, savesDirectory, configDirectory, cacheDirectory, workDirectory,
+        exportsDirectory,
     ]
 
     /// Creates the layout if needed. Safe to call on every launch.
@@ -46,6 +49,14 @@ enum ContainerLayout {
         let wua = gameDirectory.appendingPathComponent("game.wua")
         return FileManager.default.fileExists(atPath: rpx.path)
             || FileManager.default.fileExists(atPath: wua.path)
+    }
+
+    /// True when Game/ holds an extracted dump (code/main.rpx), which is
+    /// what ps_ios_start's game_dir expects. A staged game.wua alone is
+    /// not launchable until .wua extraction is wired.
+    static var hasExtractedGame: Bool {
+        let rpx = gameDirectory.appendingPathComponent("code/main.rpx")
+        return FileManager.default.fileExists(atPath: rpx.path)
     }
 
     /// Drops rebuildable caches (memory-pressure response; see GameSession).
