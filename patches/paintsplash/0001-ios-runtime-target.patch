@@ -34,10 +34,10 @@ index 6ce0ca41..b9f3be63 100644
 +endif()
 diff --git a/cmake/ios.cmake b/cmake/ios.cmake
 new file mode 100644
-index 00000000..89ba69ef
+index 00000000..39cf093b
 --- /dev/null
 +++ b/cmake/ios.cmake
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,111 @@
 +# iOS target (PAINTSPLASH_IOS=ON): static runtime library for
 +# arm64-apple-ios, linked into the app shell at the finale together with
 +# game objects precompiled on a Mac the builder controls.
@@ -80,10 +80,26 @@ index 00000000..89ba69ef
 +FetchContent_Declare(moltenvk URL https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar
 +                     URL_HASH SHA256=b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1 SOURCE_SUBDIR none)
 +FetchContent_MakeAvailable(moltenvk)
-+set(MOLTENVK_IOS_LIB ${moltenvk_SOURCE_DIR}/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a)
-+if(NOT EXISTS ${MOLTENVK_IOS_LIB})
-+  message(FATAL_ERROR "MoltenVK iOS static slice not found: ${MOLTENVK_IOS_LIB}")
++# FetchContent strips a single top-level archive dir, so the slice may sit
++# at MoltenVK/static/... or MoltenVK/MoltenVK/static/... under SOURCE_DIR
++# depending on tarball layout; resolve robustly instead of hard-coding.
++file(GLOB_RECURSE MOLTENVK_CANDIDATES
++  "${moltenvk_SOURCE_DIR}/*/MoltenVK.xcframework/ios-arm64/libMoltenVK.a")
++list(APPEND MOLTENVK_CANDIDATES
++  "${moltenvk_SOURCE_DIR}/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
++  "${moltenvk_SOURCE_DIR}/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a")
++set(MOLTENVK_IOS_LIB "")
++foreach(cand IN LISTS MOLTENVK_CANDIDATES)
++  if(EXISTS "${cand}")
++    set(MOLTENVK_IOS_LIB "${cand}")
++    break()
++  endif()
++endforeach()
++if(NOT MOLTENVK_IOS_LIB)
++  file(GLOB_RECURSE _mvk_all "${moltenvk_SOURCE_DIR}/libMoltenVK.a" "${moltenvk_SOURCE_DIR}/*/libMoltenVK.a")
++  message(FATAL_ERROR "MoltenVK iOS static slice not found under ${moltenvk_SOURCE_DIR}; libMoltenVK.a files present: ${_mvk_all}")
 +endif()
++message(STATUS "MoltenVK iOS static slice: ${MOLTENVK_IOS_LIB}")
 +
 +find_package(ZLIB REQUIRED)
 +include(cmake/archives.cmake NO_POLICY_SCOPE)
