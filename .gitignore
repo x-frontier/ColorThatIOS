@@ -1,0 +1,28 @@
+# Build output
+build/
+*.o
+*.a
+DerivedData/
+xcuserdata/
+
+# NEVER commit game data or anything derived from it.
+# The dump, generated recompiled code, and built apps stay off GitHub.
+*.wua
+*.wud
+*.wux
+*.rpx
+*.app
+*.ipa
+keys.txt
+/code/
+/content/
+/meta/
+game/
+dump/
+generated/
+finale/
+
+# Local tooling
+.DS_Store
+
+dist/
