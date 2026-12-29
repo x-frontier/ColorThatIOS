@@ -55,9 +55,15 @@ final class RuntimeBridge: @unchecked Sendable {
         var fatal: (@convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void)?
     }
 
+    // The callbacks pointer is UnsafeRawPointer, not
+    // UnsafePointer<PsIosCallbacks>: a Swift struct is not
+    // Objective-C/C representable, so naming it in a @convention(c)
+    // signature is a compile error ("not representable in
+    // Objective-C"). The layout passed is still PsIosCallbacks,
+    // which mirrors the C struct field for field.
     private typealias StartFn = @convention(c) (
         UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
-        UnsafePointer<CChar>?, UnsafePointer<PsIosCallbacks>?) -> Int32
+        UnsafePointer<CChar>?, UnsafeRawPointer?) -> Int32
     private typealias StartedFn = @convention(c) () -> Int32
     private typealias SetSurfaceFn = @convention(c) (UnsafeMutableRawPointer?, Int32, Int32) -> Void
     private typealias SetLayoutFn = @convention(c) (
@@ -160,7 +166,7 @@ final class RuntimeBridge: @unchecked Sendable {
                 cacheDir.path.withCString { cache in
                     workDir.path.withCString { work in
                         withUnsafePointer(to: &callbacksStorage) { callbacks in
-                            startFn(game, save, cache, work, callbacks)
+                            startFn(game, save, cache, work, UnsafeRawPointer(callbacks))
                         }
                     }
                 }
