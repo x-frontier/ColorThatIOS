@@ -43,6 +43,15 @@ if [ -f "$STUBS_DIR/unknown-symbols.txt" ]; then
   fail "unclassified symbols in $STUBS_DIR/unknown-symbols.txt -- pin them with generate_stubs.py --map, do not guess"
 fi
 
+# The plist is copied verbatim into the .app, so its
+# CFBundleExecutable must name the binary we link ($APP_NAME) and its
+# MinimumOSVersion must match the deployment target, or the signed
+# app will not launch. Fail before linking, not after ESign.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+python3 "$SCRIPT_DIR/check_info_plist.py" \
+  "$INFO_PLIST" "$APP_NAME" "$DEPLOYMENT_TARGET" \
+  || fail "INFO_PLIST does not match APP_NAME/DEPLOYMENT_TARGET"
+
 # Force-keep the shell<->runtime bridge: RuntimeBridge.swift resolves
 # these via dlsym, so nothing references them at link time and
 # -dead_strip would drop them.  -export_dynamic puts them in the

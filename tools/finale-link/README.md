@@ -75,8 +75,15 @@ signature/entitlements embedded) and zip the unsigned IPA.
 
 ## Tests
 
+Both link scripts first run `check_info_plist.py`: the plist is
+copied verbatim into the `.app`, so `CFBundleExecutable` must match
+`APP_NAME` and `MinimumOSVersion` must match `DEPLOYMENT_TARGET`, or
+the ESign-signed app will not launch.
+
 ```sh
 python3 tools/finale-link/tests/test_generate_stubs.py
+python3 tools/finale-link/tests/test_check_info_plist.py
+python3 tools/finale-link/tests/test_bridge_consistency.py
 ```
 
 Synthetic `nm` output only; no SDK, dump, or game code involved.

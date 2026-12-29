@@ -48,6 +48,16 @@ if exist "%STUBS_DIR%\unknown-symbols.txt" (
   exit /b 1
 )
 
+rem The plist is copied verbatim into the .app, so its
+rem CFBundleExecutable must name the binary we link (%APP_NAME%) and
+rem its MinimumOSVersion must match the deployment target, or the
+rem signed app will not launch. Fail before linking, not after ESign.
+%PYTHON% "%~dp0check_info_plist.py" "%INFO_PLIST%" "%APP_NAME%" "%DEPLOYMENT_TARGET%"
+if errorlevel 1 (
+  echo ERROR: INFO_PLIST does not match APP_NAME/DEPLOYMENT_TARGET 1>&2
+  exit /b 1
+)
+
 rem Force-keep the shell-runtime bridge: RuntimeBridge.swift resolves
 rem these via dlsym, so -dead_strip would drop them without -u.
 rem -export_dynamic puts them in the dynamic symbol table for
