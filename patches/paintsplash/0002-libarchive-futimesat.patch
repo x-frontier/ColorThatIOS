@@ -1,0 +1,15 @@
+diff --git a/cmake/ios.cmake b/cmake/ios.cmake
+--- a/cmake/ios.cmake
++++ b/cmake/ios.cmake
+@@ -66,6 +66,11 @@
+ endif()
+ message(STATUS "MoltenVK iOS static slice: ${MOLTENVK_IOS_LIB}")
+ 
+ find_package(ZLIB REQUIRED)
++# libarchive (via archives.cmake): futimesat() is not in the iPhoneOS
++# SDK, but its configure check can false-positive when cross-compiling
++# from macOS, defining HAVE_FUTIMESAT and breaking the build. Force it
++# off; libarchive falls back to futimens/utimes paths available on iOS.
++set(HAVE_FUTIMESAT OFF CACHE INTERNAL "" FORCE)
+ include(cmake/archives.cmake NO_POLICY_SCOPE)
+ target_link_libraries(cemu_latte PUBLIC ZLIB::ZLIB)
