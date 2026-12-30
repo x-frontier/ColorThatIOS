@@ -43,4 +43,4 @@ jobs:
           xcrun lipo -info "$BIN" | grep -q arm64
           # MoltenVK must be statically linked, not a dylib dependency:
           xcrun otool -L "$BIN" | tee /tmp/otool.txt
-          ! grep -qi moltenvk /tmp/otool.txt
+          ! tail -n +2 /tmp/otool.txt | grep -qi moltenvk
